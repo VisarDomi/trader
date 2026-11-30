@@ -8,8 +8,8 @@ import type { FamilyClock, LeaderboardRow, PortfolioClock } from './types.ts';
  * Agents that are yardsticks, not strategies; they are never judged or retired: random entries,
  * buy and hold, and the leverage ladder (one signal at every leverage, to show what leverage does).
  */
-export { CONTROL_SLUGS, RANDOM_BASELINE_SLUG, LIFECYCLE, floorMet, loserMature, isCandidate } from '../../../apps/backend/src/engine/policy.ts';
-import { CONTROL_SLUGS, LIFECYCLE, floorMet, loserMature, isCandidate, silentDaysFor } from '../../../apps/backend/src/engine/policy.ts';
+export { CONTROL_SLUGS, RANDOM_BASELINE_SLUG, LIFECYCLE, floorMet, loserMature, isCandidate, silentDaysFor } from './policy.ts';
+import { CONTROL_SLUGS, LIFECYCLE, floorMet, loserMature, isCandidate, silentDaysFor } from './policy.ts';
 
 export const VERDICT = {
 	CONTROL: 'control',

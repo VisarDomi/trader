@@ -8,6 +8,7 @@ import { strategyContext } from '../strategy/history';
 const arenaPath=process.env.INSPECTION_ARENA_DB??join(import.meta.dir,'../../../data/arena.db');
 const spoolPath=process.env.INSPECTION_TICK_DB??join(dirname(arenaPath),'ticks.db');
 const db=new Database(arenaPath,{readonly:true});
+db.exec('PRAGMA busy_timeout = 5000; PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;');
 const cache=new Map<string,{body:string;until:number;bytes:number}>(),pending=new Map<string,Promise<string>>();
 let serial=Promise.resolve();
 async function load(id:string,key:string,stage:string){

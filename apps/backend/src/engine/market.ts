@@ -3,13 +3,12 @@ import type { LiveExecution } from './venue.ts';
  * MarketEngine — everything trading one instrument: its bar series (one per
  * timeframe in use) and every AgentRun on it.
  *
- * Per 1-minute candle:
- *   1. every run checks stops / funding / equity against the candle
- *   2. the candle is pushed into every series; some bars close
- *   3. runs whose primary timeframe closed a bar get onBar()
- *
- * Backtests call processCandle(); the live arena calls stepCandle() and
- * dispatchBar() separately so it can fetch forecasts in between.
+ * Tick path (arena, backtests and real executor):
+ *   1. stepTick() accepts the quote, updates the live minute candle, closes elapsed bars,
+ *      and checks stops / funding / margin on runs the quote can change
+ *   2. dispatchBar() calls agents whose primary series closed a bar (the arena fetches
+ *      TimesFM forecasts between stepTick and dispatchBar)
+ *   3. dispatchTick() calls agents that declare onTick()
  */
 import type { Bar, Forecast, ForecastSpec, Timeframe } from '../sdk/types.ts';
 import type { Instrument } from './instruments.ts';
@@ -20,7 +19,6 @@ import { BarSeries, type Candle } from './series.ts';
 import type { Tick } from './ticks.ts';
 import { MINUTE_MS } from './clock.ts';
 import { QUOTE_MAX_AGE_MS, CONTINUOUS_QUOTES_MS } from './venue.ts';
-import { RiskBatch, RISK_OUTPUT_WIDTH } from './risk-native.ts';
 
 export const TICK_HISTORY_LIMIT = 512;
 /**
@@ -96,15 +94,13 @@ export class MarketEngine {
   get lastAcceptedTick(): Tick | null {
     return this.lastTick;
   }
-  private readonly risk: RiskBatch;
 
   constructor(
     readonly instrument: Instrument,
     private readonly forecasts: ForecastProvider | null = null,
-    useNativeRisk = true,
     /** Deliver a quote only to runs it can change (see AgentRun.quoteMatters); false delivers every quote to every run. */
     readonly skipIdleQuotes = true,
-  ) { this.risk = new RiskBatch(useNativeRisk); }
+  ) {}
 
   getSeries(tf: Timeframe): BarSeries {
     let s = this.series.get(tf);
@@ -150,7 +146,6 @@ export class MarketEngine {
     });
     this.runs.push(run);
     if (run.agent.onTick) this.tickRuns.push(run);
-    this.risk.invalidate();
     const list = this.runsByPrimary.get(def.timeframe) ?? [];
     list.push(run);
     this.runsByPrimary.set(def.timeframe, list);
@@ -158,7 +153,6 @@ export class MarketEngine {
   }
 
   removeRun(run: AgentRun): void {
-    this.risk.invalidate();
     const i = this.runs.indexOf(run);
     if (i >= 0) this.runs.splice(i, 1);
     const tickIndex = this.tickRuns.indexOf(run);
@@ -242,15 +236,13 @@ export class MarketEngine {
         c.volume += q.volume ?? 1;
       }
     }
-    const risk = this.risk.evaluate(this.runs, q);
     const runs = this.runs, skip = this.skipIdleQuotes;
     this.acceptedTicks++;
     for (let i = 0; i < runs.length; i++) {
       const run = runs[i]!;
-      // The native risk batch updates positions itself; with it only flat idle runs are skipped.
-      if (skip && (risk === undefined ? !run.quoteMatters(q) : run.quoteIdle)) continue;
+      if (skip && !run.quoteMatters(q)) continue;
       this.deliveredRunTicks++;
-      run.onTick(q, false, risk, i * RISK_OUTPUT_WIDTH, continuous);
+      run.onTick(q, false, continuous);
     }
     return closed;
   }

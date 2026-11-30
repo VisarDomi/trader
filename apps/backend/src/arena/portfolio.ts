@@ -12,7 +12,7 @@
  * is what makes it answer sooner than any member: a group's Sharpe ratio grows with the independent bets in it.
  */
 import type { PortfolioMember, PortfolioView } from '@trader/shared/types';
-import type { ArenaDB } from './db.ts';
+import type { ArenaDB, RunRow } from './db.ts';
 import { RUN_KIND } from './db.ts';
 import { RUN_STATUS } from '../engine/run.ts';
 import { DAY_MS } from '../engine/clock.ts';
@@ -75,7 +75,7 @@ export class Portfolios {
   eligible(rule: PortfolioRule, now: number): PortfolioPick['members'] {
     const slugs = new Map(this.db.agents().map(a => [a.id, a.slug]));
     const members: PortfolioPick['members'] = [];
-    for (const run of this.db.listRuns(RUN_KIND.DEMO, false)) {
+    for (const run of this.db.listRuns(RUN_KIND.DEMO, false, true)) {
       if (run.status !== RUN_STATUS.RUNNING || isShadow(run.id) || CONTROL_SLUGS.has(slugs.get(run.agent_id) ?? run.agent_id)) continue;
       const backtest = this.judging.backtestFor(run, now);
       if (backtest && backtest.daily.sd > 0 && backtest.rawSharpe >= rule.minBacktestSharpe) members.push({ id: run.id, scale: 1 / backtest.daily.sd });
@@ -98,17 +98,24 @@ export class Portfolios {
   }
 
   /** The portfolio's weekday returns since its first pick: each pick holds from the first close after it to the next pick. */
-  series(id: string, now: number): PortfolioSeries {
+  series(id: string, now: number, runCache?: Map<string, RunRow | null>): PortfolioSeries {
     const picks = this.state(id)?.picks ?? [], closes: number[] = [], returns: number[] = [];
     for (const [i, pick] of picks.entries()) {
-      const held = weigh(pick.members.flatMap(m => this.forward(m, now)), pick.at, picks[i + 1]?.at ?? Infinity);
+      const held = weigh(pick.members.flatMap(m => this.forward(m, now, runCache)), pick.at, picks[i + 1]?.at ?? Infinity);
       closes.push(...held.closes); returns.push(...held.returns);
     }
     return { closes, returns, stats: statsOf(returns) };
   }
 
-  private forward(m: { id: string; scale: number }, now: number): Weighed[] {
-    const run = this.db.run(m.id);
+  private getRun(id: string, cache?: Map<string, RunRow | null>): RunRow | null {
+    if (cache?.has(id)) return cache.get(id)!;
+    const row = this.db.runMeta(id);
+    cache?.set(id, row);
+    return row;
+  }
+
+  private forward(m: { id: string; scale: number }, now: number, runCache?: Map<string, RunRow | null>): Weighed[] {
+    const run = this.getRun(m.id, runCache);
     if (!run) return [];
     const s = this.judging.forwardSeries(run, run.started_at, run.retired ? run.ended_at ?? run.updated_at : now);
     return [{ closes: s.closes, returns: s.returns, scale: m.scale }];
@@ -118,10 +125,10 @@ export class Portfolios {
    * The latest pick's weights over its members' backtests: the floor under the portfolio's volatility and the
    * return the pick was chosen for.
    */
-  backtest(id: string, now: number): DailyStats | null {
+  backtest(id: string, now: number, runCache?: Map<string, RunRow | null>): DailyStats | null {
     const pick = this.state(id)?.picks.at(-1);
     if (!pick) return null;
-    const histories = pick.members.map(m => { const run = this.db.run(m.id); return run ? this.judging.backtestFor(run, now) : null; });
+    const histories = pick.members.map(m => { const run = this.getRun(m.id, runCache); return run ? this.judging.backtestFor(run, now) : null; });
     const key = `${pick.at}|${histories.reduce((n, h) => n + (h?.at ?? 0), 0)}`, kept = this.pasts.get(id);
     if (kept?.key === key) return kept.stats;
     const held = weigh(pick.members.flatMap((m, i) => (histories[i] ? [{ closes: histories[i]!.closes, returns: histories[i]!.returns, scale: m.scale }] : [])));
@@ -134,17 +141,18 @@ export class Portfolios {
   views(now: number, monkey: number | null): PortfolioView[] {
     const rules = Object.entries(this.rules()), bar = rules.length / LIFECYCLE.ALONE_ALPHA;
     const agents = new Map(this.db.agents().map(a => [a.id, a]));
+    const runCache = new Map<string, RunRow | null>();
     return rules.map(([id, rule]) => {
       const state = this.state(id), picks = state?.picks ?? [], pick = picks.at(-1);
-      const series = this.series(id, now), own = series.stats, past = this.backtest(id, now);
+      const series = this.series(id, now, runCache), own = series.stats, past = this.backtest(id, now, runCache);
       const t = judgedT(own, past), e = eValue(t, own.n), days = state && pick ? Math.max(0, now - state.since) / DAY_MS : 0;
       let worth = 1;
       const curve = series.closes.map((c, i) => ({ t: c, value: (worth *= 1 + series.returns[i]!) - 1 }));
       const weight = pick?.members.reduce((n, m) => n + m.scale, 0) ?? 0;
       const members: PortfolioMember[] = (pick?.members ?? []).flatMap(m => {
-        const run = this.db.run(m.id);
+        const run = this.getRun(m.id, runCache);
         if (!run) return [];
-        const since = this.forward(m, now)[0], backtest = this.judging.backtestFor(run, now);
+        const since = this.forward(m, now, runCache)[0], backtest = this.judging.backtestFor(run, now);
         let grown = 1, seen = 0;
         for (let i = 0; since && i < since.closes.length; i++) if (since.closes[i]! > pick!.at) { grown *= 1 + since.returns[i]!; seen++; }
         return [{ runId: run.id, agentId: run.agent_id, name: agents.get(run.agent_id)?.name ?? run.agent_id, epic: run.epic, leverage: run.leverage,

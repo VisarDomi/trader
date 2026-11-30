@@ -6,7 +6,7 @@
   import { untrack } from 'svelte';
   import type { Snapshot } from '@sveltejs/kit';
   import {readLeaderboardState,leaderboardURL,matchesAgentQuery,type LeaderboardState} from '$lib/leaderboard-state';
-	import { ago, day, isControl, lev, levTitle, median, num, pct, pctPlain, sign, usd, utc } from '$lib/format';
+	import { day, isControl, lev, levTitle, median, num, pct, pctPlain, sign, utc } from '$lib/format';
 	import OverfitScatter from '$lib/components/OverfitScatter.svelte';
   import LiveRefresh from '$lib/components/LiveRefresh.svelte';
   import ValueBars from '$lib/components/ValueBars.svelte';
@@ -30,7 +30,6 @@
 	let pageNumber = $state(initial.pageNumber);
 	const PAGE_SIZE = 100;
 	const scenarios = $derived([...new Set(['standard',...data.scenarios.map(s => s.name),...(scenario==='all'?[]:[scenario])])]);
-	const totalVirtual = $derived(data.scenarios.length?data.scenarios.reduce((n, s) => n + s.count, 0):null);
 	let hideControls = $state(initial.hideControls);
 	let sortKey = $state<string>(initial.sortKey);
 	let sortDesc = $state(initial.sortDesc);
@@ -79,11 +78,6 @@
 		[VERDICT.CONTROL]: 2,
 		[VERDICT.RETIRE]: 1,
 		[VERDICT.RETIRED]: 0,
-	};
-	const STAGE_DOT: Partial<Record<Verdict, string>> = {
-		[VERDICT.CONFIRMED]: 'status-good',
-		[VERDICT.CANDIDATE]: 'status-good',
-		[VERDICT.RETIRE]: 'status-critical',
 	};
 
 	// ------------------------------------------------------------ per-run rows
@@ -194,23 +188,6 @@
 		}),
 	);
 
-	// ------------------------------------------------------------ luck band (monkeys)
-	const luck = $derived.by(() => {
-		const monkeys = filtered.filter(r => r.slug === 'random-baseline' && r.metrics && r.metrics.trades > 0);
-		if (monkeys.length === 0) return null;
-		const rets = monkeys.map(r => r.metrics!.totalReturn);
-		const sharpes = monkeys.map(r => r.metrics!.sharpe);
-		return {
-			n: monkeys.length,
-			minReturn: Math.min(...rets),
-			maxReturn: Math.max(...rets),
-			maxSharpe: Math.max(...sharpes),
-		};
-	});
-
-	const demoStarted = $derived(data.demo.length ? Math.min(...data.demo.map(r => r.startedAt)) : 0);
-	const tradedDemo = $derived(data.demo.filter(r => (r.metrics?.trades ?? 0) > 0).length);
-
 	function sortBy(key: string) {
 		pageNumber=1;
 		if (sortKey === key) sortDesc = !sortDesc;
@@ -233,8 +210,6 @@
 		if(view!=='virtual')return r.metrics?.days;
 		return r.evidence?.clock?.days??Math.max(0,(r.evidence?.asOf??Date.now())-r.startedAt)/86_400_000;
 	}
-	const accountFunding=$derived(data.evidence?.accountCashflows.totals.find(r=>r.type==='SWAP')?.amount);
-	const unallocatedFunding=$derived(data.evidence?.accountCashflows.unallocated.find(r=>r.type==='SWAP')?.amount);
 </script>
 
 <LiveRefresh recovering={!!data.error||data.warnings.length>0||!data.arena.up} />
@@ -375,17 +350,8 @@
 <style>
  .page-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}.small{font-size:12px}.result-charts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.result-charts h2{font-size:14px}.results-table{max-height:none}.agent-name{font-weight:500;text-decoration:none}.filters summary{cursor:pointer;font-size:12px;color:var(--ink-2)}.filters[open]{flex-basis:100%;border-top:1px solid var(--grid);padding-top:12px}.filters .row{padding-top:12px}@media(max-width:700px){.result-charts{grid-template-columns:1fr}}
 
-	td.stage,
-	td.lev {
-		white-space: nowrap;
-	}
 	tr.control td {
 		color: var(--ink-2);
-	}
-	.luck {
-		font-size: 13px;
-		color: var(--ink-2);
-		padding: 10px 14px;
 	}
 	td .badge {
 		margin-left: 6px;

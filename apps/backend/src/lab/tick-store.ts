@@ -22,14 +22,19 @@ export async function storeTickChunk(journalId: string, ticks: RecordedTick[], s
     const packed = packTicks(quotes);
     if (JSON.stringify(unpackTicks(packed.payload, packed.sha256)) !== JSON.stringify(quotes))
       throw new Error('tick compression round-trip failed');
+    let start = Infinity, end = -Infinity;
+    for (const q of quotes) {
+      if (q.receivedAt < start) start = q.receivedAt;
+      if (q.receivedAt > end) end = q.receivedAt;
+    }
     return {
       epic,
       quotes,
       packed,
       first: quotes[0]!.id,
       through: quotes.at(-1)!.id,
-      start: Math.min(...quotes.map((q) => q.receivedAt)),
-      end: Math.max(...quotes.map((q) => q.receivedAt)),
+      start,
+      end,
     };
   });
   const metadata = sessions.map((s) => ({

@@ -305,17 +305,6 @@ export class CapitalClient {
     this.logins++;
   }
 
-  /** Select a sub-account by its display name (e.g. "Gerti"). Session-scoped. */
-  async useAccount(accountName: string): Promise<string> {
-    const { accounts } = await this.get<{
-      accounts: { accountId: string; accountName: string }[];
-    }>('/api/v1/accounts');
-    const match = accounts.find(a => a.accountName === accountName);
-    if (!match) throw new Error(`Capital.com sub-account "${accountName}" not found`);
-    await this.selectAccount(match.accountId);
-    return match.accountId;
-  }
-
   /**
    * Put this session on `accountId` and verify it with GET /session. The choice
    * survives re-logins. Note: Capital.com also makes it the login's "preferred"

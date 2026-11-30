@@ -27,6 +27,7 @@ const nyFormatter = new Intl.DateTimeFormat('en-US', {
   minute: '2-digit',
 });
 
+const MAX_OFFSET_CACHE = 50_000;
 const offsetByHour = new Map<number, number>();
 let lastFundingAt = NaN, lastFundingDay = 0;
 
@@ -39,6 +40,7 @@ export function newYorkOffsetMs(t: number): number {
     const parts = Object.fromEntries(nyFormatter.formatToParts(new Date(at)).map(p => [p.type, p.value]));
     const localAsUtc = Date.UTC(+parts.year!, +parts.month! - 1, +parts.day!, +parts.hour!, +parts.minute!);
     offset = localAsUtc - at;
+    if (offsetByHour.size >= MAX_OFFSET_CACHE) offsetByHour.clear();
     offsetByHour.set(hour, offset);
   }
   return offset;

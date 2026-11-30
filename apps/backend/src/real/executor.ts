@@ -23,7 +23,7 @@ import { loadAgents, type LoadedAgent } from '../engine/loader.ts';
 import { MarketEngine, type ClosedBar } from '../engine/market.ts';
 import type { AgentRun, RunEvent } from '../engine/run.ts';
 import { VirtualVenue, DEFAULT_EXECUTION_MS } from '../engine/venue.ts';
-import type { Side } from '../sdk/types.ts';
+import { TIMEFRAME_MS, type Side } from '../sdk/types.ts';
 import { closingDirection, confirmsDeal } from '../arena/broker.ts';
 import { QuoteStream } from '../arena/stream.ts';
 import { RealDB, type RealAssignment, type RealDealRow } from './db.ts';
@@ -246,7 +246,7 @@ export class RealExecutor {
     this.db.setAssignment(assignment);
     this.db.event('info', 'real', `assigned ${req.runId} (${req.epic} 1:${req.leverage}) to ${this.accountName ?? this.opts.accountId}`);
     try {
-      await this.activate(assignment);
+      await this.activate(assignment, agent);
       await this.enqueue(() => this.refreshAccount());
       await this.enqueue(() => this.reconcile());
     } catch (err) {
@@ -336,10 +336,9 @@ export class RealExecutor {
     this.lastCandle = 0;
   }
 
-  private async activate(assignment: RealAssignment): Promise<void> {
+  private async activate(assignment: RealAssignment, preloadedAgent?: LoadedAgent): Promise<void> {
     this.teardownRunner();
-    const { agents } = await loadAgents(this.opts.agentsDir);
-    const agent = agents.find(a => a.id === assignment.agentId);
+    const agent = preloadedAgent ?? (await loadAgents(this.opts.agentsDir)).agents.find(a => a.id === assignment.agentId);
     if (!agent) throw new Error(`Agent ${assignment.agentId} not found`);
     const inst = { ...getInstrument(assignment.epic) };
     const engine = new MarketEngine(inst);
@@ -388,8 +387,7 @@ export class RealExecutor {
 
   private async warmUp(assignment: RealAssignment, agent: LoadedAgent, engine: MarketEngine, run: AgentRun): Promise<void> {
     const now = Date.now();
-    const tfMinutes = agent.def.timeframe === '1m' ? 1 : agent.def.timeframe === '5m' ? 5 : agent.def.timeframe === '15m' ? 15 : agent.def.timeframe === '1h' ? 60 : agent.def.timeframe === '4h' ? 240 : 1440;
-    const lookbackMs = Math.max(3 * DAY_MS, ((agent.def.warmup ?? 0) + 20) * tfMinutes * MINUTE_MS);
+    const lookbackMs = Math.max(3 * DAY_MS, ((agent.def.warmup ?? 0) + 20) * TIMEFRAME_MS[agent.def.timeframe]);
     const from = now - lookbackMs;
     const completedBefore = Math.floor(now / MINUTE_MS) * MINUTE_MS;
     let cursor = from;
@@ -494,8 +492,8 @@ export class RealExecutor {
     }
   }
 
-  private async ensureLockedAccount(): Promise<void> {
-    if (this.verifiedLogins === this.client.logins && this.currency === this.expectedCurrency) return;
+  private async ensureLockedAccount(): Promise<boolean> {
+    if (this.verifiedLogins === this.client.logins && this.currency === this.expectedCurrency) return false;
     await this.client.selectAccount(this.opts.accountId);
     const { accounts } = await this.client.get<{ accounts: ApiAccount[] }>('/api/v1/accounts');
     const mine = accounts.find(a => a.accountId === this.opts.accountId);
@@ -513,11 +511,15 @@ export class RealExecutor {
     this.available = mine.balance.available ?? mine.balance.balance;
     this.equity = mine.balance.balance + mine.balance.profitLoss;
     this.verifiedLogins = this.client.logins;
+    return true;
   }
 
   async refreshAccount(): Promise<void> {
     try {
-      await this.ensureLockedAccount();
+      if (await this.ensureLockedAccount()) {
+        this.lastError = null;
+        return;
+      }
       const { accounts } = await this.client.get<{ accounts: ApiAccount[] }>('/api/v1/accounts');
       const mine = accounts.find(a => a.accountId === this.opts.accountId);
       if (!mine) throw new Error(`Locked real account ${this.opts.accountId} disappeared`);

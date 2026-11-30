@@ -54,16 +54,17 @@ interface AgentReview {
   retireAgent: boolean;
 }
 
-const [status, broker, demo, events, held] = await Promise.all([
+const [status, broker, standard, events, held] = await Promise.all([
   get<ArenaStatus>('/api/status'),
-  get<{ status: BrokerStatus | null }>('/api/broker'),
-  get<LeaderboardRow[]>('/api/leaderboard?kind=demo'),
+  get<{ status: BrokerStatus | null }>('/api/broker?deals=0'),
+  get<LeaderboardRow[]>('/api/leaderboard?kind=demo&scenario=standard'),
   get<ArenaEvent[]>('/api/events?limit=2000'),
   get<PortfolioView[]>('/api/portfolios'),
 ]);
 
 const now = Date.now();
-const standard = demo.filter(r => !r.comparisonOnly);
+const comparisonRuns = Number(status.execution?.comparisonRuns ?? 0);
+const totalLiveRuns = standard.length + comparisonRuns;
 const runs: RunReview[] = standard.map(r => {
   const a = assess(r, now), c = r.evidence?.clock;
   return {
@@ -121,7 +122,7 @@ const errorKinds = [...Map.groupBy(recentErrors, e => `${e.source}: ${e.message.
   .map(([kind, es]) => ({ kind, count: es.length, last: Math.max(...es.map(e => e.time)) }))
   .sort((a, b) => b.count - a.count);
 const b = broker.status;
-const demoStart = demo.length ? Math.min(...demo.map(r => r.startedAt)) : now;
+const demoStart = standard.length ? Math.min(...standard.map(r => r.startedAt)) : now;
 
 const report = {
   generatedAt: new Date(now).toISOString(),
@@ -152,7 +153,7 @@ const report = {
       : null,
     recentErrors: errorKinds,
   },
-  capacity: { liveRuns: demo.length, standardRuns: standard.length, comparisonRuns: demo.length - standard.length, paperSoftCap: LIFECYCLE.PAPER_RUN_SOFT_CAP, roomForRuns: LIFECYCLE.PAPER_RUN_SOFT_CAP - demo.length },
+  capacity: { liveRuns: totalLiveRuns, standardRuns: standard.length, comparisonRuns, paperSoftCap: LIFECYCLE.PAPER_RUN_SOFT_CAP, roomForRuns: LIFECYCLE.PAPER_RUN_SOFT_CAP - totalLiveRuns },
   verdicts: Object.fromEntries(Object.values(VERDICT).map(v => [v, count(v)])),
   monkeySanity: { monkeys, wouldBeCandidates: monkeyCandidates },
   /** Strategy records ever started: what the confirmed bar is counted over. */

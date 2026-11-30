@@ -105,7 +105,7 @@ export async function check(state: State, now: number, heavyResourcesPaused?:boo
   try {
     [status, { status: broker }, events] = await Promise.all([
       get<ArenaStatus>('/api/status'),
-      get<{ status: BrokerStatus | null }>('/api/broker'),
+      get<{ status: BrokerStatus | null }>('/api/broker?deals=0'),
       get<ArenaEvent[]>('/api/events?limit=300'),
     ]);
   } catch (err) {
@@ -132,9 +132,7 @@ export async function check(state: State, now: number, heavyResourcesPaused?:boo
   if(status.tickStorage?.warning)alerts.push({key:'storage-budget',title:'Trader storage growth exceeds its budget forecast',body:`Whole project ${(status.tickStorage.totalBytes/1e9).toFixed(1)} GB; two-year stress estimate ${(status.tickStorage.stressTwoYearBytes/1e9).toFixed(1)} GB against 100 GB. ${ASK_CLAUDE}`,userAction:false});
   if (now - (status.tickStorage?.at ?? status.startedAt) > STORAGE_REPORT_MAX_AGE_MS)
     alerts.push({key:'storage-stale',title:'Trader storage estimate is stale',body:`The storage report has not refreshed for over six hours. Run bun run storage --refresh and inspect the archive job. ${ASK_CLAUDE}`,userAction:false,needsStreak:true});
-  const markets = await get<{ virtual?: { markets?: MarketState[] } }>('/api/execution')
-    .then(x => x.virtual?.markets ?? [])
-    .catch(() => [] as MarketState[]);
+  const markets = (status.execution?.markets as MarketState[] | undefined) ?? [];
   for (const epic of ALWAYS_OPEN_EPICS) {
     const last = status.quotes[epic]?.lastCandle ?? 0;
     if (now - last > STALE_CANDLE_MS && !closedByCapital(markets, epic, now)) {

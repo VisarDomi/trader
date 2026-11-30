@@ -4,8 +4,7 @@ import { isShadow } from './pipeline.ts';
 import { ENGINE_VERSION } from '../engine/version.ts';
 
 const UNKNOWN_REASON = 'Reason not recorded';
-function archivedRun(row: RunRow): GraveyardRun {
-  const extra = row.extra ? JSON.parse(row.extra) : {};
+function archivedRun(row: RunRow, extra: Record<string, any>): GraveyardRun {
   const metrics = row.metrics ? JSON.parse(row.metrics) as RunMetrics : null;
   return {
     id:row.id, kind:row.kind, epic:row.epic, leverage:row.leverage, capital:row.capital, equity:row.equity,
@@ -26,7 +25,7 @@ export function graveyard(db: ArenaDB): GraveyardEntry[] {
     let entry = groups.get(key);
     if (!entry) {
       const a = agents.get(agentId);
-      if (!versions.has(agentId)) versions.set(agentId, new Set(db.agentVersions(agentId).map(v => v.code_hash)));
+      if (!versions.has(agentId)) versions.set(agentId, new Set(db.agentVersions(agentId, false).map(v => v.code_hash)));
       entry = {key,agentId,name:a?.name ?? agentId,codeHash,
         category:!a?.active ? GRAVEYARD_CATEGORY.AGENT : codeHash !== a.code_hash ? GRAVEYARD_CATEGORY.VERSION : GRAVEYARD_CATEGORY.RUNS,
         hasSource:versions.get(agentId)!.has(codeHash),startedAt:0,endedAt:null,runs:[],backtests:[],comparisonRuns:0};
@@ -35,26 +34,27 @@ export function graveyard(db: ArenaDB): GraveyardEntry[] {
     return entry;
   };
   const platformOnly = new Map<string, boolean>();
-  for (const r of db.runs(RUN_KIND.DEMO,true)) {
-    if (!r.retired) continue;
+  for (const r of db.listRetiredRuns(RUN_KIND.DEMO)) {
     const entry = group(r.agent_id,r.code_hash);
     if (isShadow(r.id)) entry.comparisonRuns++;
     else {
-      entry.runs.push(archivedRun(r));
-      const cat = r.extra ? JSON.parse(r.extra).retirement?.category : undefined;
+      const extra = r.extra ? JSON.parse(r.extra) : {};
+      entry.runs.push(archivedRun(r, extra));
+      const cat = extra.retirement?.category;
       platformOnly.set(entry.key, (platformOnly.get(entry.key) ?? true) && cat === GRAVEYARD_CATEGORY.PLATFORM);
     }
     entry.startedAt = Math.min(entry.startedAt || r.started_at,r.started_at);
     entry.endedAt = Math.max(entry.endedAt ?? 0,r.ended_at ?? 0) || null;
   }
   for (const a of agents.values()) if (!a.active) group(a.id,a.code_hash);
-  for (const r of db.runs(RUN_KIND.BACKTEST,true)) {
+  for (const r of db.listRuns(RUN_KIND.BACKTEST,true)) {
     const a = agents.get(r.agent_id);
     if (!r.retired && a?.active && r.code_hash === a.code_hash) continue;
     const entry = groups.get(`${r.agent_id}:${r.code_hash}`) ?? (!a?.active || r.retired || r.code_hash !== a.code_hash ? group(r.agent_id,r.code_hash) : undefined);
     if (entry) {
-      entry.backtests.push(archivedRun(r));
-      const retirement = r.extra ? JSON.parse(r.extra).retirement : null;
+      const extra = r.extra ? JSON.parse(r.extra) : {};
+      entry.backtests.push(archivedRun(r, extra));
+      const retirement = extra.retirement ?? null;
       if (retirement?.at) entry.endedAt = Math.max(entry.endedAt ?? 0,retirement.at);
     }
   }

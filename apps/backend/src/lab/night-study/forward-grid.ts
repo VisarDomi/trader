@@ -102,7 +102,7 @@ export async function runGrid(epic:string,end:number,full=false){
     schema:1,epic,engineVersion:ENGINE_VERSION,generatedAt:Date.now(),durationMs:Date.now()-began,idleQuotes:full?'all':'ohlc',
     window:{start:window.start,end:window.end,cohortDefined:COHORT_DEFINED},
     sources:{rule:{id:'visar-night',codeHash:src.codeHash},control:{id:'visar-night',codeHash:src.codeHash}},
-    data:data?{mode:data.mode,recordedTicks:data.recordedTicks,syntheticTicks:data.syntheticTicks,recordedMinutes:(data as any).recordedMinutes??null,candleMinutes:(data as any).candleMinutes??null}:null,
+    data:data?{mode:data.mode,recordedTicks:data.recordedTicks,syntheticTicks:data.syntheticTicks,recordedMinutes:data.recordedMinutes,candleMinutes:data.syntheticMinutes}:null,
     dimensions:{windows:WINDOWS,dayFilters:DAY_FILTERS,gapsBp:GAPS,leverage:LEVERAGE,sides:SIDES},
     cells:cells.map((c,i)=>{
       const r=results[i]!,m=r.metrics;

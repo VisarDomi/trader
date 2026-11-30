@@ -119,7 +119,7 @@ export async function backtestEpic(
   if(!rules)throw new Error(`missing Capital rules snapshot for ${epic}`);
   const market={...rules,snapshot:{...rules.snapshot,marketStatus:'TRADEABLE'}};
   venue.update(market,clock);
-  const engine = new MarketEngine(instrument, forecasts, true, !thinning.everyRunEveryQuote);
+  const engine = new MarketEngine(instrument, forecasts, !thinning.everyRunEveryQuote);
   const runs = specs.map(({ agent, leverage }) =>
     engine.addRun({
       runId: backtestRunId(window.id, agent.id, epic, leverage),

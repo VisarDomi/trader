@@ -1,6 +1,5 @@
 /**
- * Server-side client for the arena API (127.0.0.1:4120 on the server; the
- * same port through the SSH tunnel when developing on the lab PC).
+ * Server-side client for the arena API on loopback (127.0.0.1:4120).
  */
 import { env } from '$env/dynamic/private';
 import type {
@@ -48,6 +47,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const arena = {
+	health: () => call<{ ok: boolean; ready: boolean; streamConnected: boolean; time: number }>('/api/health'),
 	evidence: () => call<EvidenceOverview>('/api/evidence'),
 	execution: () => call<any>('/api/execution'),
 	scenarios: () => call<{ name: string; count: number }[]>('/api/scenarios'),

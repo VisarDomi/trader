@@ -26,6 +26,8 @@ export interface RealDealRow extends RealDealSummary {
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA temp_store = MEMORY;
 
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,

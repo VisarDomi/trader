@@ -13,18 +13,14 @@
     "push-history": "bun run src/lab/push-history.ts",
     "forecasts": "bun run src/lab/forecast-precompute.ts",
     "check-agent": "bun run src/lab/check-agent.ts",
-    "calibrate-night": "bun run src/lab/calibrate-night.ts",
     "arena": "bun run src/arena/main.ts",
     "review": "bun run src/lab/review.ts",
     "twins": "bun run src/lab/twins.ts",
-    "stream-probe": "bun run src/lab/stream-probe.ts",
     "watchdog": "bun run src/lab/watchdog.ts",
     "audit-capital": "bun run src/lab/audit-capital.ts",
     "audit-costs": "bun run src/lab/audit-costs.ts",
     "benchmark-arena": "bun run src/lab/benchmark-arena.ts",
-    "benchmark-ticks": "bun run src/lab/benchmark-ticks.ts",
-    "build-native": "bash native/build.sh",
-    "test-native": "TRADER_RISK_BACKEND=native bun test src/engine/risk-native.test.ts"
+    "benchmark-ticks": "bun run src/lab/benchmark-ticks.ts"
   },
   "dependencies": {
     "@trader/shared": "*"

@@ -22,7 +22,7 @@ export interface StrategyContext {
   exitRule:string; protections:{stopLoss:number|null;takeProfit:number|null;closeAt:number|null};
 }
 export type Inputs=Pick<AgentContext,'bar'|'bars'|'ta'|'tf'|'params'|'state'|'forecast'|'tick'|'time'|'timeframe'|'leverage'|'equity'|'position'>;
-export const CONTEXT_BYTES=24*1024, CONTEXT_POINTS=72;
+export const CONTEXT_POINTS = 72;
 export const supportedVersions=versions as Record<string,{hash:string;timeframe:AgentContext['timeframe'];extra:AgentContext['timeframe'][];description:string}>;
 export function beforeEntryState(slug:string,state:Record<string,unknown>):Record<string,unknown> {
   if(slug==='timesfm-band')return {q10:state.q10,q90:state.q90};

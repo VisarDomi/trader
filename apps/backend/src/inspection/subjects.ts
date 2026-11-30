@@ -16,14 +16,13 @@ export function subject(db:Database,runId:string,key:string,stage:string,now=Dat
   if(stage==='capital'){
     if(key==='open')throw Error('Select a broker deal');
     const d=db.query<any,[number,string]>("SELECT * FROM broker_deals WHERE id=? AND run_id=? AND account LIKE 'Arena%'").get(Number(key),runId);if(!d||d.status==='failed'||d.open_price==null)throw Error('Broker deal not found');
-    const intent=d.virtual_fill_time?db.query<any,[string,number,string]>('SELECT entry_reason,exit_note,exit_reason,exit_time FROM trades WHERE run_id=? AND entry_time=? AND side=? ORDER BY idx LIMIT 1').get(runId,d.virtual_fill_time,d.side):null;
+    const paper=d.virtual_fill_time?db.query<any,[string,number,string]>('SELECT idx,size,entry_time,exit_time,entry_price,exit_price,pnl,entry_reason,exit_note,exit_reason FROM trades WHERE run_id=? AND entry_time=? AND side=? ORDER BY idx LIMIT 1').get(runId,d.virtual_fill_time,d.side):null;
     const pos=run.snapshot?JSON.parse(run.snapshot).position:null;
-    const entryReason=intent?.entry_reason??(pos?.entryTime===d.virtual_fill_time?pos.entryReason:null);
-    const linkedExit=intent&&d.close_requested_time&&Math.abs(d.close_requested_time-intent.exit_time)<60000;
-    const paper=d.virtual_fill_time?db.query<any,[string,number,string]>('SELECT idx,size,entry_time,exit_time,entry_price,exit_price,pnl,exit_note FROM trades WHERE run_id=? AND entry_time=? AND side=? ORDER BY idx LIMIT 1').get(runId,d.virtual_fill_time,d.side):null;
+    const entryReason=paper?.entry_reason??(pos?.entryTime===d.virtual_fill_time?pos.entryReason:null);
+    const linkedExit=paper&&d.close_requested_time&&Math.abs(d.close_requested_time-paper.exit_time)<60000;
     const twin:Twin|null=paper?{stage:'virtual',key:String(paper.idx),side:d.side,size:paper.size,entryTime:paper.entry_time,exitTime:paper.exit_time,entryPrice:paper.entry_price,exitPrice:paper.exit_price,pnl:paper.pnl,note:paper.exit_note,timeline:[]}:null;
     return {...base,twin,timeline:timeline(d),side:d.side,size:d.size,entryTime:d.confirmed_time??d.open_time,exitTime:d.status==='closed'?d.close_time:null,entryPrice:d.open_price,exitPrice:d.close_price,
-      pnl:d.pnl,funding:null,entryEquity:null,entryReason:entryReason??null,exitReason:linkedExit?(intent.exit_note||exits[intent.exit_reason]||intent.exit_reason):(d.note||null),exitCode:linkedExit?intent.exit_reason:null,intentEntryTime:d.virtual_fill_time??undefined,decisionTime:d.decision_time??undefined};
+      pnl:d.pnl,funding:null,entryEquity:null,entryReason:entryReason??null,exitReason:linkedExit?(paper.exit_note||exits[paper.exit_reason]||paper.exit_reason):(d.note||null),exitCode:linkedExit?paper.exit_reason:null,intentEntryTime:d.virtual_fill_time??undefined,decisionTime:d.decision_time??undefined};
   }
   const p=key==='open'?(run.snapshot?JSON.parse(run.snapshot).position:null):null;
   if(key==='open'){

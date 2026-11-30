@@ -16,17 +16,22 @@ const invalidators: (() => void)[] = [];
 
 /** Stale-while-revalidate cache: after the first read, stale callers get the cached value immediately while one refresh runs in the background. */
 function swr<T>(ms: number, read: () => Promise<T>) {
-	let at = 0, ready: T | undefined, hasReady = false, inflight: Promise<T> | null = null;
+	let at = 0, ready: T | undefined, hasReady = false, inflight: Promise<T> | null = null, gen = 0;
 	const start = () => {
 		if (inflight) return inflight;
+		const startedGen = gen;
 		const p = read().then(
-			v => { ready = v; hasReady = true; at = Date.now(); if (inflight === p) inflight = null; return v; },
+			v => {
+				if (startedGen === gen) { ready = v; hasReady = true; at = Date.now(); }
+				if (inflight === p) inflight = null;
+				return v;
+			},
 			err => { if (inflight === p) inflight = null; throw err; },
 		);
 		inflight = p;
 		return p;
 	};
-	invalidators.push(() => { at = 0; hasReady = false; ready = undefined; inflight = null; });
+	invalidators.push(() => { gen++; at = 0; hasReady = false; ready = undefined; inflight = null; });
 	return (): Promise<T> => {
 		if (hasReady) {
 			if (Date.now() - at > ms) void start().catch(() => {});
@@ -42,6 +47,7 @@ const agentList = swr(60_000, () => arena.agents('none'));
 const graveyard = swr(300_000, () => arena.graveyard());
 const portfolios = swr(30_000, () => arena.portfolios());
 
+const MAX_RANKING_CACHE = 24;
 const rankingCache = new Map<string, ReturnType<typeof swr<LeaderboardRow[]>>>();
 invalidators.push(() => rankingCache.clear());
 function cachedRankings(stage: string, scenario: string | null): Promise<LeaderboardRow[]> {
@@ -57,6 +63,7 @@ function cachedRankings(stage: string, scenario: string | null): Promise<Leaderb
 				stage === 'virtual' ? scenario ?? 'standard' : 'standard',
 			),
 		);
+		if (rankingCache.size >= MAX_RANKING_CACHE) rankingCache.delete(rankingCache.keys().next().value!);
 		rankingCache.set(key, entry);
 	}
 	return entry();
@@ -122,7 +129,7 @@ export async function loadScreen(screen: ScreenName, q: URLSearchParams, journal
 			const d = await inspection.trade(id, q.get('trade') ?? '', q.get('stage') ?? 'virtual');
 			return tradeScreen(d, d.subject.name);
 		}
-		case 'accounts': return accountsScreen(await broker());
+		case 'accounts': return accountsScreen(await brokerStatusOnly());
 		case 'account': {
 			const [b, agents] = await Promise.all([broker(), agentList().catch(() => [])]);
 			return accountScreen(b, id, new Map(agents.map(a => [a.id, a.name])));

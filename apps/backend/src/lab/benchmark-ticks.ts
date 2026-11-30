@@ -7,7 +7,6 @@ import { startApi } from '../arena/api.ts';
 import type { CapitalClient } from '../capital/client.ts';
 import fixtures from '../engine/fixtures/capital-markets.json';
 import { TICK_SOURCE, type Tick } from '../engine/ticks.ts';
-import { riskBackend } from '../engine/risk-native.ts';
 import { MINUTE_MS } from '../engine/clock.ts';
 import { unpackTicks } from '../data/tick-codec.ts';
 import { sql } from '../data/db.ts';
@@ -84,7 +83,7 @@ try {
     trades += run.trades.length;
   }
   timings.sort((a,b) => a-b);
-  console.log(JSON.stringify({ riskBackend, runs: arena.tracked.size, positions, trades, from, end, quotes: selected.length, startupMs, paceMs, dashboardEvery,
+  console.log(JSON.stringify({ runs: arena.tracked.size, positions, trades, from, end, quotes: selected.length, startupMs, paceMs, dashboardEvery,
     cpuMs: (used.user + used.system) / 1000, p50Ms: timings[Math.floor(timings.length * .5)], p95Ms: timings[Math.floor(timings.length * .95)],
     maxMs: timings.at(-1), persistMs, rssMb: process.memoryUsage().rss / 1e6, digest: digest.digest('hex') }, null, 2));
 } finally {

@@ -32,11 +32,16 @@ const SCHEMA = `
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+PRAGMA cache_size = -65536;
+PRAGMA temp_store = MEMORY;
+PRAGMA journal_size_limit = 67108864;
 CREATE TABLE IF NOT EXISTS decision_frames (
   run_id TEXT NOT NULL, decision_time INTEGER NOT NULL, entry_time INTEGER,
   payload BLOB NOT NULL, PRIMARY KEY(run_id, decision_time)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS decision_frames_by_entry ON decision_frames(run_id,entry_time);
+CREATE INDEX IF NOT EXISTS decision_frames_unlinked ON decision_frames(decision_time) WHERE entry_time IS NULL;
 
 CREATE TABLE IF NOT EXISTS agents (
   id TEXT PRIMARY KEY,
@@ -69,6 +74,7 @@ CREATE TABLE IF NOT EXISTS runs (
   agent_id TEXT NOT NULL,
   code_hash TEXT NOT NULL,
   epic TEXT NOT NULL,
+  leverage INTEGER,
   window_id TEXT,
   status TEXT NOT NULL,
   capital REAL NOT NULL,
@@ -104,6 +110,7 @@ CREATE TABLE IF NOT EXISTS trades (
   execution TEXT,
   PRIMARY KEY (run_id, idx)
 );
+CREATE INDEX IF NOT EXISTS trades_by_entry ON trades (run_id, entry_time);
 
 CREATE TABLE IF NOT EXISTS equity (
   run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -149,10 +156,23 @@ CREATE TABLE IF NOT EXISTS broker_deals (
   close_price REAL,
   paper_close_price REAL,
   pnl REAL,
-  note TEXT
+  note TEXT,
+  decision_time INTEGER,
+  sent_time INTEGER,
+  confirmed_time INTEGER,
+  close_requested_time INTEGER,
+  accepted_time INTEGER,
+  virtual_fill_time INTEGER,
+  bar_close_time INTEGER,
+  cash_adjustment REAL,
+  upl REAL,
+  reconciled_at REAL
 );
 CREATE INDEX IF NOT EXISTS deals_by_status ON broker_deals (status);
 CREATE INDEX IF NOT EXISTS deals_by_run ON broker_deals (run_id);
+CREATE INDEX IF NOT EXISTS deals_by_identity ON broker_deals (deal_id, account_id);
+CREATE INDEX IF NOT EXISTS deals_by_run_fill ON broker_deals (run_id, virtual_fill_time);
+CREATE INDEX IF NOT EXISTS deals_by_status_close ON broker_deals (status, close_time);
 
 CREATE TABLE IF NOT EXISTS broker_cashflows (
   account_id TEXT NOT NULL, reference TEXT NOT NULL, deal_id TEXT NOT NULL,
@@ -318,6 +338,7 @@ export const CANDLES_BEFORE_SQL = (table: 'candles' | 'stream_candles') => `SELE
 
 export class ArenaDB {
   readonly db: Database;
+  private readonly kvCache = new Map<string, string | null>();
 
   constructor(path: string) {
     mkdirSync(dirname(path), { recursive: true });
@@ -402,7 +423,12 @@ export class ArenaDB {
   }
 
   tx<T>(fn: () => T): T {
-    return this.db.transaction(fn)();
+    try {
+      return this.db.transaction(fn)();
+    } catch (err) {
+      this.kvCache.clear();
+      throw err;
+    }
   }
 
   /** A disk worker checkpoints this database (disk.ts), so no commit on the main thread runs one and its fsyncs. */
@@ -513,8 +539,16 @@ export class ArenaDB {
       .all(agentId);
   }
 
-  runsForAgent(agentId: string): RunRow[] {
-    return this.db.query<RunRow, [string]>(`SELECT * FROM runs WHERE agent_id = ? ORDER BY kind, epic, started_at DESC`).all(agentId);
+  /** Single run row without the snapshot blob, for read models that never resume execution. */
+  runMeta(id: string): RunRow | null {
+    return this.db.query<RunRow, [string]>(`SELECT ${RUN_LIST_COLUMNS} FROM runs WHERE id = ?`).get(id) ?? null;
+  }
+
+  /** Retired runs of one kind without snapshot blobs (graveyard). */
+  listRetiredRuns(kind: RunKind): RunRow[] {
+    return this.db
+      .query<RunRow, [string]>(`SELECT ${RUN_LIST_COLUMNS} FROM runs WHERE kind = ? AND retired = 1 ORDER BY id`)
+      .all(kind);
   }
 
   createDemoRun(r: {
@@ -537,30 +571,36 @@ export class ArenaDB {
 
   retireRun(id: string, now: number, status: RunStatus, reason?: string): void {
     this.tx(() => {
-      this.db.query(`UPDATE runs SET retired = 1, ended_at = ?, status = ? WHERE id = ?`).run(now, status, id);
+      this.db.query(`UPDATE runs SET retired = 1, ended_at = ?, status = ?, snapshot = NULL WHERE id = ?`).run(now, status, id);
       if (reason) {
-        const row = this.run(id);
-        if (row) this.setRunExtra(id, { ...(row.extra ? JSON.parse(row.extra) : {}), retirement: {at: now, reason} });
+        const row = this.db.query<{ extra: string | null }, [string]>(`SELECT extra FROM runs WHERE id = ?`).get(id);
+        if (row) this.setRunExtra(id, { ...(row.extra ? JSON.parse(row.extra) : {}), retirement: { at: now, reason } });
       }
     });
   }
 
   /** Rescue exact historical reasons before their rolling event/log records are pruned. */
   private preserveRetirementReasons(): void {
-    const rows = this.db.query<RunRow, []>(`SELECT * FROM runs WHERE retired = 1 AND json_extract(extra, '$.retirement') IS NULL`).all();
+    const rows = this.db
+      .query<{ id: string; ended_at: number | null; updated_at: number; extra: string | null }, []>(
+        `SELECT id, ended_at, updated_at, extra FROM runs WHERE retired = 1 AND json_extract(extra, '$.retirement') IS NULL`,
+      )
+      .all();
     if (!rows.length) return;
     const reasons = new Map<string, string>();
-    for (const e of this.db.query<{message:string}, []>(`SELECT message FROM events WHERE message LIKE 'retired %' ORDER BY time`).all()) {
+    for (const e of this.db.query<{ message: string }, []>(`SELECT message FROM events WHERE message LIKE 'retired %' ORDER BY time`).all()) {
       const match = /^retired (\S+)(?: \(roster\))?: (.+)$/.exec(e.message);
       if (match) reasons.set(match[1]!, match[2]!);
     }
-    for (const l of this.db.query<{run_id:string;message:string}, []>(`SELECT run_id, message FROM logs WHERE message LIKE 'retired %' ORDER BY time`).all())
+    for (const l of this.db
+      .query<{ run_id: string; message: string }, []>(`SELECT run_id, message FROM logs WHERE message LIKE 'retired %' ORDER BY time`)
+      .all())
       if (!reasons.has(l.run_id)) reasons.set(l.run_id, l.message);
     this.tx(() => {
       for (const row of rows) {
         const extra = row.extra ? JSON.parse(row.extra) : {};
-        const reason = extra.demotionReason ?? reasons.get(row.id);
-        if (reason) this.setRunExtra(row.id, {...extra, retirement:{at:row.ended_at ?? row.updated_at,reason}});
+        const reason = extra.demotionReason ?? reasons.get(row.id) ?? null;
+        this.setRunExtra(row.id, { ...extra, retirement: { at: row.ended_at ?? row.updated_at, reason } });
       }
     });
   }
@@ -760,17 +800,6 @@ export class ArenaDB {
     return this.db.query<CostCandidate,[string,number]>(`SELECT t.*,r.epic FROM trades t JOIN runs r ON r.id=t.run_id WHERE t.run_id=? AND t.idx=?`).get(runId,idx);
   }
 
-  /** Two common completed-hour observations, with exact timestamp joins, not interpolated curves. */
-  matchedEquity(runId: string, benchmarkId: string, since: number) {
-    const first = this.db.query<{t:number;strategy:number;benchmark:number},[string,string,number]>(`
-      SELECT s.t,s.equity strategy,b.equity benchmark FROM equity s JOIN equity b ON b.run_id=? AND b.t=s.t
-      WHERE s.run_id=? AND s.t>=? ORDER BY s.t LIMIT 1`).get(benchmarkId,runId,since);
-    const last = this.db.query<{t:number;strategy:number;benchmark:number},[string,string]>(`
-      SELECT s.t,s.equity strategy,b.equity benchmark FROM equity s JOIN equity b ON b.run_id=? AND b.t=s.t
-      WHERE s.run_id=? ORDER BY s.t DESC LIMIT 1`).get(benchmarkId,runId);
-    return { first, last };
-  }
-
   /** Closed trades of a run that were entered in [from, before). */
   tradesEntered(runId: string, from: number, before: number): number {
     return this.db.query<{ n: number }, [string, number, number]>(`SELECT COUNT(*) n FROM trades WHERE run_id = ? AND entry_time >= ? AND entry_time < ?`).get(runId, from, before)?.n ?? 0;
@@ -796,6 +825,14 @@ export class ArenaDB {
 
   linkDecision(runId:string,decisionTime:number,entryTime:number):void {
     this.db.query('UPDATE decision_frames SET entry_time=? WHERE run_id=? AND decision_time=? AND entry_time IS NULL').run(entryTime,runId,decisionTime);
+  }
+
+  /** Drop unlinked (rejected/unfilled) decision frames older than `retainMs`, at most once a day via the partial index. */
+  pruneDecisions(now: number, retainMs = 7 * 86_400_000): void {
+    const last = this.getSetting<number>('decisions.prunedAt', 0);
+    if (now - last < 86_400_000) return;
+    this.db.query(`DELETE FROM decision_frames WHERE entry_time IS NULL AND decision_time < ?`).run(now - retainMs);
+    this.setSetting('decisions.prunedAt', now);
   }
 
   upsertEquity(runId: string, t: number, equity: number): void {
@@ -825,12 +862,17 @@ export class ArenaDB {
   }
 
   pruneLogs(): void {
-    this.db.exec(`
-      DELETE FROM logs WHERE rowid IN (
-        SELECT rowid FROM (
-          SELECT rowid, ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY time DESC) AS rn FROM logs
-        ) WHERE rn > ${MAX_LOGS_PER_RUN}
-      )`);
+    const bloated = this.db
+      .query<{ run_id: string }, [number]>(`SELECT run_id FROM logs GROUP BY run_id HAVING COUNT(*) > ?`)
+      .all(MAX_LOGS_PER_RUN);
+    if (bloated.length > 0) {
+      const del = this.db.query(
+        `DELETE FROM logs WHERE run_id = ? AND rowid NOT IN (SELECT rowid FROM logs WHERE run_id = ? ORDER BY time DESC LIMIT ?)`,
+      );
+      this.tx(() => {
+        for (const { run_id } of bloated) del.run(run_id, run_id, MAX_LOGS_PER_RUN);
+      });
+    }
     this.db.exec(`DELETE FROM events WHERE rowid NOT IN (SELECT rowid FROM events ORDER BY time DESC LIMIT ${MAX_EVENTS})`);
   }
 
@@ -1144,16 +1186,24 @@ export class ArenaDB {
   }
 
   getSetting<T>(key: string, fallback: T): T {
-    const row = this.db.query<{ value: string }, [string]>(`SELECT value FROM kv WHERE key = ?`).get(key);
-    return row ? (JSON.parse(row.value) as T) : fallback;
+    let raw = this.kvCache.get(key);
+    if (raw === undefined) {
+      const row = this.db.query<{ value: string }, [string]>(`SELECT value FROM kv WHERE key = ?`).get(key);
+      raw = row ? row.value : null;
+      this.kvCache.set(key, raw);
+    }
+    return raw !== null ? (JSON.parse(raw) as T) : fallback;
   }
 
   setSetting(key: string, value: unknown): void {
-    this.db.query(`INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`).run(key, JSON.stringify(value));
+    const raw = JSON.stringify(value);
+    this.db.query(`INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`).run(key, raw);
+    this.kvCache.set(key, raw);
   }
 
   deleteSetting(key: string): void {
     this.db.query(`DELETE FROM kv WHERE key = ?`).run(key);
+    this.kvCache.set(key, null);
   }
 
   /** The run's stored equity at `t`: its latest observation at or before it. */

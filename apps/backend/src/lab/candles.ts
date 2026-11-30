@@ -5,7 +5,7 @@
  * to a compact binary file under data/candles/ so parallel backtest workers
  * can load it quickly. Layout: Float64Array of rows × [time, o, h, l, c, spread, volume].
  */
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { sql } from '../data/db.ts';
 import { DAY_MS } from '../engine/clock.ts';
@@ -64,6 +64,13 @@ export async function loadCandleArray(epic: string, start: number, end: number, 
   const data = await fromDatabase(epic, start, end);
   mkdirSync(CANDLE_DIR, { recursive: true });
   await Bun.write(path, data.buffer as ArrayBuffer);
+  // Replace older partial/shorter caches for the same (epic, start) so daily rolling windows don't accumulate forever.
+  const prefix = `${epic}_${start}_`;
+  for (const name of readdirSync(CANDLE_DIR)) {
+    if (!name.startsWith(prefix) || !name.endsWith('.f64')) continue;
+    const prevEnd = Number(name.slice(prefix.length, -4));
+    if (Number.isFinite(prevEnd) && prevEnd < end) rmSync(join(CANDLE_DIR, name), { force: true });
+  }
   return data;
 }
 
@@ -83,10 +90,4 @@ export function candleAt(data: Float64Array, i: number): Candle {
     spread: data[o + 5]!,
     volume: data[o + 6]!,
   };
-}
-
-export async function availableRange(epic: string): Promise<{ start: number; end: number; rows: number } | null> {
-  const [row] = await sql`SELECT MIN(timestamp) AS s, MAX(timestamp) AS e, COUNT(*)::int AS n FROM candles WHERE instrument = ${epic}`;
-  if (!row || row.s === null) return null;
-  return { start: Number(row.s), end: Number(row.e), rows: Number(row.n) };
 }

@@ -106,7 +106,7 @@ console.log(`arena live: ${arena.tracked.size} demo runs`);
 
 if (broker) {
   // After the arena: the mirror needs the live runs, and replayed history is never mirrored.
-  broker.setCandidateSource(() => arena.mirrorCandidates());
+  broker.setCandidateSource(() => arena.mirrorCandidates(), id => arena.mirrorCandidateFor(id));
   realRemote?.start();
   await broker.start();
 }

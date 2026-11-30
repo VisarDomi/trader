@@ -3,6 +3,7 @@
  * Used across both the Web UI and iPhone API v2 screens without altering strategy codeHashes.
  */
 import type { AgentDetail, AgentListItem, LeaderboardRow } from '@trader/shared';
+import { CONTROL_SLUGS } from '@trader/shared';
 import roster from '../../../../../apps/backend/agents/roster.json';
 
 export type AgentCategoryId = 'visar' | 'trend' | 'reversion' | 'allocation' | 'forecast' | 'controls';
@@ -72,14 +73,10 @@ const TREND_SLUGS = new Set([
 	'supertrend', 'adx-dmi', 'hma-slope', 'keltner-trend', 'lrs-sma200', 'noise-area-momentum',
 ]);
 const ALLOCATION_SLUGS = new Set(['vol-managed-hold', 'vol-target', 'cppi', 'shannon-demon']);
-const CONTROL_SET = new Set([
-	'buy-hold', 'random-baseline', 'leverage-ladder', 'constant-leverage',
-	'bold-play', 'martingale-monkey', 'skew-monkey', 'visar-night-control',
-]);
 
 export function agentCategory(slug: string): AgentCategoryId {
 	if (slug === 'visar-night') return 'visar';
-	if (CONTROL_SET.has(slug)) return 'controls';
+	if (CONTROL_SLUGS.has(slug)) return 'controls';
 	if (slug.startsWith('timesfm-')) return 'forecast';
 	if (TREND_SLUGS.has(slug)) return 'trend';
 	if (ALLOCATION_SLUGS.has(slug)) return 'allocation';

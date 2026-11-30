@@ -145,9 +145,6 @@ export const INSTRUMENTS: Record<string, Instrument> = {
 
 export const ALL_EPICS: string[] = Object.keys(INSTRUMENTS);
 
-/** Daily overnight-funding charge time (UTC hour). Capital.com charges at 21:00 UTC. */
-export const SWAP_HOUR_UTC = 21;
-
 export function getInstrument(epic: string): Instrument {
   const instrument = INSTRUMENTS[epic];
   if (!instrument) {

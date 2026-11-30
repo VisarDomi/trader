@@ -2,16 +2,14 @@ import { arena } from '$lib/server/arena';
 
 export async function load() {
 	try {
-		const status = await arena.status();
+		const health = await arena.health();
 		return {
 			arena: {
 				up: true,
-				streamConnected: status.stream.connected,
-				demoRuns: status.demoRuns,
-				forecasterOk: status.forecaster.reachable,
+				streamConnected: health.streamConnected,
 			},
 		};
 	} catch {
-		return { arena: { up: false, streamConnected: false, demoRuns: 0, forecasterOk: false } };
+		return { arena: { up: false, streamConnected: false } };
 	}
 }

@@ -1,4 +1,3 @@
-import { CONTROL_SLUGS, LIFECYCLE } from '../engine/policy.ts';
 /**
  * BrokerMirror — copies the paper trades of manually promoted runs onto Capital.com DEMO
  * accounts as real demo orders. It measures how far real fills drift from the
@@ -363,6 +362,7 @@ export class BrokerMirror {
   private readonly opens: number[] = [];
   private readonly runOpens = new Map<string, number[]>();
   private candidates: () => MirrorCandidate[] = () => [];
+  private candidateLookup?: (runId: string) => MirrorCandidate | undefined;
   private live: MirrorCandidate[] = [];
   private unassigned: SlotCandidate[] = [];
   private cycleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -411,9 +411,14 @@ export class BrokerMirror {
     return s;
   }
 
-  /** The arena's live runs. Must be set before start(). */
-  setCandidateSource(source: () => MirrorCandidate[]): void {
+  /** The arena's live runs. Must be set before start(). Pass an O(1) `lookup` to avoid full scans on order/reconcile paths. */
+  setCandidateSource(source: () => MirrorCandidate[], lookup?: (runId: string) => MirrorCandidate | undefined): void {
     this.candidates = source;
+    this.candidateLookup = lookup;
+  }
+
+  private lookupCandidate(runId: string): MirrorCandidate | undefined {
+    return this.candidateLookup ? this.candidateLookup(runId) : this.candidates().find(c => c.runId === runId);
   }
 
   get enabled(): boolean {
@@ -947,14 +952,15 @@ export class BrokerMirror {
       return promotedSet.has(c.runId);
     });
     // Manual promotion only: assignSlots keeps sticky slots for promoted runs without auto-swapping or auto-demoting.
-    const plan = assignSlots(before, usable, eligible, new Set(this.excluded));
+    const excludedSet = new Set(this.excluded);
+    const plan = assignSlots(before, usable, eligible, excludedSet);
     this.db.setSetting(BROKER_SETTINGS.RUN_ACCOUNTS, plan.assignments);
     // Prune Real entry only when a run is no longer live (e.g. code changed, retired, busted).
     // A Real run intentionally lives on Hetzner (not in PC demo `plan.assignments`).
     const real = this.realRuns;
     const activeReal = real.filter(id => liveIds.has(id));
     if (activeReal.length !== real.length) this.db.setSetting(BROKER_SETTINGS.REAL, activeReal);
-    this.unassigned = live.filter(c => !plan.assignments[c.runId] && !this.excluded.includes(c.runId));
+    this.unassigned = live.filter(c => !plan.assignments[c.runId] && !excludedSet.has(c.runId));
     const dropped = Object.keys(before).filter(id => plan.assignments[id] === undefined);
     const added = Object.keys(plan.assignments).filter(id => before[id] === undefined);
     for (const id of dropped) this.closeRunDeals(id, 'run no longer mirrored');
@@ -1052,7 +1058,7 @@ export class BrokerMirror {
       this.db.event('warn', 'broker', `skip ${e.runId}: ${account.name} is not confirmed at 1:${run.leverage}`);
       return;
     }
-    const candidate = this.candidates().find(c => c.runId === e.runId);
+    const candidate = this.lookupCandidate(e.runId);
     // A queue delay can outlive the paper order, its position or a reversal: never send that stale open.
     // A decided order is still pending, or has filled since (then the position's current protections apply).
     const filled = candidate?.entry && candidate.side === e.side &&
@@ -1130,7 +1136,7 @@ export class BrokerMirror {
         {
           sent: () => {
             const now = Date.now();
-            const entry = this.candidates().find(c => c.runId === e.runId)?.entry;
+            const entry = this.lookupCandidate(e.runId)?.entry;
             const until = entry?.validUntil ?? validUntil, at = entry?.closeAt ?? closeAt;
             if ((until !== undefined && now >= until) || (at !== undefined && now >= at))
               throw new ExpiredEntry('timed entry expired before submission');
@@ -1168,8 +1174,7 @@ export class BrokerMirror {
         return;
       }
       const dealId = conf.affectedDeals?.[0]?.dealId ?? conf.dealId ?? null;
-      const direction = e.side === 'long' ? DIRECTION_BUY : DIRECTION_SELL;
-      if (!confirmsDeal(conf, { epic: inst.epic, direction, size }) || (dealId && this.db.openDeals().some(d => d.deal_id === dealId))) {
+      if (dealId && this.db.openDeals().some(d => d.deal_id === dealId)) {
         // Not this order's confirmation: leave the deal unconfirmed; reconcile adopts the position by epic, side and size.
         this.db.updateDeal(rowId, {
           note: `unconfirmed: confirmation was for ${conf.epic} ${conf.direction} ${conf.size} (${dealId})`,
@@ -1224,8 +1229,9 @@ export class BrokerMirror {
     protection: { stopLoss: number | null; takeProfit: number | null; trailingStop?: number | null }): Promise<void> {
     const row = this.db.openDeals().find(d => d.id === rowId);
     if (!row || row.deal_id !== dealId) return;
-    const latest = this.candidates().find(c => c.runId === e.runId && c.side === e.side && c.entry &&
-      (e.fillTime === null ? c.entry.time >= e.decisionTime : c.entry.time === e.fillTime))?.entry;
+    const c = this.lookupCandidate(e.runId);
+    const latest = c && c.side === e.side && c.entry &&
+      (e.fillTime === null ? c.entry.time >= e.decisionTime : c.entry.time === e.fillTime) ? c.entry : undefined;
     if (latest && (latest.stopLoss !== protection.stopLoss || latest.takeProfit !== protection.takeProfit || latest.trailingStop !== protection.trailingStop))
       await this.putStops(dealId, latest.stopLoss, latest.takeProfit, latest.trailingStop);
   }
@@ -1485,10 +1491,9 @@ export class BrokerMirror {
         this.db.event('warn', 'broker', `deal ${d.deal_id} (${d.epic}, ${d.run_id}) on ${a.name} was closed at the broker`);
       }
     }
-    const candidateByRun = new Map(this.candidates().map(c => [c.runId, c]));
     for (const p of positions) {
       const d = this.db.dealByDealId(p.position.dealId);
-      const candidate = d ? candidateByRun.get(d.run_id) : undefined;
+      const candidate = d ? this.lookupCandidate(d.run_id) : undefined;
       if (d?.account_id === a.id && candidate?.entry?.trailingStop && !p.position.trailingStop) {
         await this.putStops(p.position.dealId, null, candidate.entry.takeProfit, candidate.entry.trailingStop);
       }

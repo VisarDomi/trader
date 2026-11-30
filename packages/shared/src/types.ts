@@ -383,7 +383,7 @@ export interface LeaderboardRow {
 	data?:ReplayDataInfo|null;
 	/** Demo rows: mirrored onto a broker demo account. */
 	mirrored: boolean;
-	/** Demo rows promoted to the tracked Real stage (Capital API remains demo-only). */
+	/** Demo rows promoted to the Real USD stage (executed by trader-real on Hetzner). */
 	real?: boolean;
 	stage?: 'backtest' | 'virtual' | 'demo' | 'real';
 	scenario?: string;

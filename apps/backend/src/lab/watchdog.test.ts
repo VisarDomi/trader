@@ -10,11 +10,12 @@ function fixture(startedAt: number, ready: boolean, reportAt = NOW, crypto = {la
   const response = async (input: Parameters<typeof fetch>[0]) => {
     const path = new URL(String(input)).pathname;
     const data = path === '/api/status' ? {
-      startedAt, execution: {ready}, stream: {connected:true},
+      startedAt,
+      execution: { ready, markets: ['BTCUSD', 'ETHUSD'].map(epic => ({ epic, updatedAt: NOW - 60_000, marketStatus: crypto.marketStatus })) },
+      stream: {connected:true},
       quotes: {BTCUSD:{lastCandle:crypto.lastCandle}, ETHUSD:{lastCandle:crypto.lastCandle}},
       forecaster: {reachable:false, lastSuccessAt:0}, loadErrors:[], tickStorage:{at:reportAt,warning:false},
-    } : path === '/api/broker' ? {status:{accounts:[],prefix:'Arena'}}
-      : path === '/api/execution' ? {virtual:{markets:['BTCUSD','ETHUSD'].map(epic => ({epic, updatedAt:NOW - 60_000, marketStatus:crypto.marketStatus}))}} : [];
+    } : path === '/api/broker' ? {status:{accounts:[],prefix:'Arena'}} : [];
     return Response.json(data);
   };
   FETCH.mockImplementation(Object.assign(response, {preconnect: () => {}}));

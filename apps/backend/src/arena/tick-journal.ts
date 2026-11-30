@@ -15,6 +15,7 @@ import { TICK_EXPORT_LIMIT } from '../engine/ticks.ts';
 const FLUSH_MS = 250;
 const BATCH_SIZE = 512;
 const RETAIN_ACKED_MS = 10 * 60_000;
+const RETAIN_CLOSED_SESSION_MS = 7 * 86_400_000;
 const PRUNE_BATCH = 250_000;
 const DISK_WARNING_BYTES = 2 * 1024 ** 3;
 export class TickJournal {
@@ -136,13 +137,22 @@ export class TickJournal {
     try {
       const insert = this.db.query('INSERT INTO ticks VALUES (?,?,?,?,?,?,?,?)');
       const stat = this.db.query(
-        `INSERT INTO stats VALUES (?,1,?,?,?) ON CONFLICT(epic) DO UPDATE SET n=n+1,last_received_at=excluded.last_received_at,last_quote_at=excluded.last_quote_at`,
+        `INSERT INTO stats VALUES (?,?,?,?,?) ON CONFLICT(epic) DO UPDATE SET n=n+excluded.n,last_received_at=excluded.last_received_at,last_quote_at=excluded.last_quote_at`,
       );
-      this.db.transaction(() => {
-        for (const q of batch) {
-          insert.run(q.id, q.session, q.epic, q.time, q.receivedAt, q.bid, q.ask, q.timestampFallback);
-          stat.run(q.epic, q.receivedAt, q.receivedAt, q.time);
+      const byEpic = new Map<string, { n: number; firstReceivedAt: number; lastReceivedAt: number; lastQuoteAt: number }>();
+      for (const q of batch) {
+        const s = byEpic.get(q.epic);
+        if (s) {
+          s.n++;
+          s.lastReceivedAt = q.receivedAt;
+          s.lastQuoteAt = q.time;
+        } else {
+          byEpic.set(q.epic, { n: 1, firstReceivedAt: q.receivedAt, lastReceivedAt: q.receivedAt, lastQuoteAt: q.time });
         }
+      }
+      this.db.transaction(() => {
+        for (const q of batch) insert.run(q.id, q.session, q.epic, q.time, q.receivedAt, q.bid, q.ask, q.timestampFallback);
+        for (const [epic, s] of byEpic) stat.run(epic, s.n, s.firstReceivedAt, s.lastReceivedAt, s.lastQuoteAt);
         if (this.session !== null)
           this.db.query('UPDATE sessions SET last_received_at=? WHERE id=?').run(batch.at(-1)!.receivedAt, this.session);
       })();
@@ -196,6 +206,9 @@ export class TickJournal {
     this.db
       .query('DELETE FROM ticks WHERE id IN (SELECT id FROM ticks WHERE id<=? AND received_at<? ORDER BY id LIMIT ?)')
       .run(this.acknowledged(), now - RETAIN_ACKED_MS, PRUNE_BATCH);
+    this.db
+      .query('DELETE FROM sessions WHERE ended_at IS NOT NULL AND ended_at<? AND id NOT IN (SELECT DISTINCT session FROM ticks)')
+      .run(now - RETAIN_CLOSED_SESSION_MS);
     // With a disk worker the checkpoint is its job (DiskWorker.autoCheckpoint).
     this.db.exec(this.disk ? 'PRAGMA incremental_vacuum(1000)' : 'PRAGMA wal_checkpoint(PASSIVE); PRAGMA incremental_vacuum(1000)');
   }

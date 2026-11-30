@@ -1,4 +1,4 @@
-import type { LeaderboardRow, RunMetrics } from '@trader/shared';
+import type { LeaderboardRow } from '@trader/shared';
 import { CONTROL_SLUGS, isControlSlug } from '@trader/shared';
 
 export function pct(x: number | null | undefined, digits = 1): string {
@@ -49,12 +49,6 @@ export function ago(ms: number | null | undefined, now = Date.now()): string {
 	return `${Math.round(s / 86400)}d ago`;
 }
 
-export function duration(ms: number): string {
-	const h = ms / 3_600_000;
-	if (h < 48) return `${h.toFixed(1)}h`;
-	return `${(h / 24).toFixed(1)}d`;
-}
-
 /** Class for a signed value: up/down/none. */
 export function sign(x: number | null | undefined): string {
 	if (x === null || x === undefined || !Number.isFinite(x) || x === 0) return '';
@@ -79,11 +73,6 @@ export function levTitle(r: Pick<LeaderboardRow, 'leverage' | 'effectiveLeverage
 export function isControl(row: Pick<LeaderboardRow, 'slug'>): boolean {
 	return isControlSlug(row.slug);
 }
-
-export type MetricKey = keyof Pick<
-	RunMetrics,
-	'totalReturn' | 'annualReturn' | 'maxDrawdown' | 'sharpe' | 'trades' | 'winRate' | 'profitFactor' | 'tStat' | 'days' | 'exposure'
->;
 
 export function median(xs: number[]): number {
 	if (xs.length === 0) return NaN;

@@ -1,7 +1,6 @@
 """TimesFM 3 forecast service for the trader platform.
 
-Runs on the lab PC's GPU. The arena (via SSH tunnel) and the backtest
-precompute job call it over HTTP:
+Runs on the lab PC's GPU. The arena and the backtest precompute job call it over loopback HTTP:
 
   GET  /health
   POST /forecast   {"horizon": 64, "series": [[close, close, ...], ...]}

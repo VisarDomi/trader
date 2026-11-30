@@ -1,7 +1,9 @@
 /** Bounded, payload-only telemetry. No credentials, bodies, account IDs or deal IDs are retained. */
 const WINDOW = 2048;
 const TIMEOUT_MS = 30_000;
-const samples: { ms: number; status: number; route: string }[] = [];
+type Sample = { ms: number; status: number; route: string };
+const samples: Sample[] = [];
+let sampleCursor = 0;
 /**
  * "METHOD /path" with the query dropped and every segment holding a digit (deal ids, references, epics) as ":id",
  * so failures can be told apart without retaining identifiers.
@@ -29,7 +31,8 @@ export function percentile(values: number[], p: number): number | null {
 export async function measuredFetch(url: string, init: RequestInit): Promise<Response> {
   const started = performance.now();
   requests++;
-  sentBytes += new TextEncoder().encode(String(init.body ?? '')).byteLength;
+  if (typeof init.body === 'string') sentBytes += Buffer.byteLength(init.body);
+  else if (init.body != null) sentBytes += Buffer.byteLength(String(init.body));
   let status = 0;
   try {
     const response = await fetch(url, {
@@ -38,15 +41,16 @@ export async function measuredFetch(url: string, init: RequestInit): Promise<Res
     });
     status = response.status;
     const body = await response.text();
-    receivedBytes += new TextEncoder().encode(body).byteLength;
+    receivedBytes += Buffer.byteLength(body);
     return new Response(body || null, {
       status,
       statusText: response.statusText,
       headers: response.headers,
     });
   } finally {
-    samples.push({ ms: performance.now() - started, status, route: route(init.method, url) });
-    if (samples.length > WINDOW) samples.shift();
+    const entry: Sample = { ms: performance.now() - started, status, route: route(init.method, url) };
+    if (samples.length < WINDOW) samples.push(entry);
+    else samples[sampleCursor++ % WINDOW] = entry;
   }
 }
 export function networkStats() {

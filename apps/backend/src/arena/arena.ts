@@ -55,7 +55,6 @@ import type { TickJournal } from './tick-journal.ts';
 import type { DiskWorker } from './disk.ts';
 import {TICK_SOURCE,type Tick} from '../engine/ticks.ts';
 import {ENGINE_VERSION} from '../engine/version.ts';
-import { riskBackend } from '../engine/risk-native.ts';
 import { ForecastAvailability } from './dependency.ts';
 import { CpuBudget } from './cpu-budget.ts';
 import { describeStall, StallMonitor } from './stall-monitor.ts';
@@ -362,11 +361,10 @@ export class Arena {
           catch {this.db.event('warn','evidence',`entry context could not be retained for ${id}`);}
         },
       });
-      const row = this.db.run(id);
-      if (row && !row.retired && row.snapshot) {
-        run.restore(JSON.parse(row.snapshot) as RunSnapshot, this.db.trades(id, 100_000), this.dailyEquity(id));
+      if (existing && !existing.retired && existing.snapshot) {
+        run.restore(JSON.parse(existing.snapshot) as RunSnapshot, this.db.trades(id, 100_000), this.dailyEquity(id));
       } else {
-        if (!row)
+        if (!existing)
           this.db.createDemoRun({
             id,
             agentId: agent.id,
@@ -380,10 +378,11 @@ export class Arena {
         run.allowOrders = false;
         fresh.add(id);
       }
+      const prevExtra = existing?.extra ? JSON.parse(existing.extra) : {};
       this.db.setRunExtra(id, {
-        ...(existing?.extra ? JSON.parse(existing.extra) : {}),
+        ...prevExtra,
         executionModel: VIRTUAL_MODEL,
-        modelChangedAt: existing?.extra ? (JSON.parse(existing.extra).modelChangedAt ?? now) : now,
+        modelChangedAt: prevExtra.modelChangedAt ?? now,
         latencyMs: DEFAULT_EXECUTION_MS,
         scenario: 'standard',
         gate: gate.reason,
@@ -392,7 +391,7 @@ export class Arena {
         priceFeed:'ticks',tickEngineVersion:ENGINE_VERSION,
       });
       this.tracked.set(id, {
-        startedAt: this.db.run(id)?.started_at ?? now,
+        startedAt: existing?.started_at ?? now,
         run,
         agent,
         epic,
@@ -461,7 +460,7 @@ export class Arena {
           comparisonOnly: true,
         });
         this.tracked.set(id, {
-          startedAt: this.db.run(id)?.started_at ?? now,
+          startedAt: row?.started_at ?? now,
           run,
           agent,
           epic,
@@ -732,10 +731,14 @@ export class Arena {
   private onQuote(epic: string, q:Tick): void {
     const engine = this.engines.get(epic);
     if (!engine) return;
-    const closed=this.cpu.measure('quotes',()=>engine.stepTick(q));
+    const t0 = performance.now();
+    const closed = engine.stepTick(q);
+    this.cpu.add('quotes', performance.now() - t0);
     if(closed===null)return;
     this.dispatchClosed(engine,closed);
-    this.cpu.measure('tickAgents',()=>engine.dispatchTick(q));
+    const t1 = performance.now();
+    engine.dispatchTick(q);
+    this.cpu.add('tickAgents', performance.now() - t1);
     this.saveStreamCandles(epic,engine);
     this.dirtyEpics.add(epic);
   }
@@ -825,39 +828,48 @@ export class Arena {
   }
 
   private demoteVirtual(now: number): void {
+    const mirrored = new Set(this.broker?.mirroredRuns ?? []);
+    const real = new Set(this.broker?.realRuns ?? []);
+    const demotions = this.db.getSetting<Record<string, { at: number }>>('broker.demotions', {});
     for (const [id, t] of this.tracked) {
-      const control = CONTROL_SLUGS.has(t.agent.slug);
-      if (control) continue;
-      const onDemo = this.broker?.mirroredRuns.includes(id) || this.broker?.realRuns.includes(id);
-      const row = this.db.run(id)!;
+      if (CONTROL_SLUGS.has(t.agent.slug)) continue;
       const broken =
         t.run.status === RUN_STATUS.BUSTED
           ? 'virtual account busted'
           : t.run.status === RUN_STATUS.ERROR
             ? 'agent errors'
             : null;
+      // Comparison copies keep their own history unless broken; they are never judged on performance or silence.
+      if (isShadow(id)) {
+        if (broken) this.retireTrackedRun(id, t, this.db.runMeta(id), now, broken);
+        continue;
+      }
       // Demo <-> Paper promotion/demotion is manual: never auto-demote a promoted Demo/Real run for performance or silence.
-      if (onDemo) {
+      if (mirrored.has(id) || real.has(id)) {
         if (broken) this.broker?.demoteToVirtual(id, broken);
         continue;
       }
-      const demoted = this.db.getSetting<Record<string, { at: number }>>('broker.demotions', {})[id];
-      const since = demoted?.at ?? row.started_at;
-      const pausedMs = t.agent.def.forecast ? (this.forecastAvailability.evidence(since,now)?.pausedMs??0) : 0;
-      const days = Math.max(0,now-since-pausedMs) / DAY_MS;
-      const trades = t.run.trades.filter(tr => tr.entryTime >= (demoted?.at ?? 0));
-      // Judged on the daily clock since its start (or its demotion from Capital), like the candidates.
-      const daily = judgedT(this.judging.forward(row, since, now), this.judging.backtestFor(row, now)?.daily);
-      const reason =
+      const demoted = demotions[id];
+      const since = demoted?.at ?? t.startedAt;
+      const pausedMs = t.agent.def.forecast ? (this.forecastAvailability.evidence(since, now)?.pausedMs ?? 0) : 0;
+      const days = Math.max(0, now - since - pausedMs) / DAY_MS;
+      const trades = demoted ? t.run.trades.filter(tr => tr.entryTime >= demoted.at) : t.run.trades;
+      let reason =
         broken ??
         (trades.length === 0 && !t.run.position && days >= silentDaysFor(t.agent.id)
           ? `no trades in ${silentDaysFor(t.agent.id)} days`
-          : loserMature(trades.length, days) && daily <= LIFECYCLE.RETIRE_TSTAT
-            ? 'losing virtual evidence'
-            : null);
+          : null);
+      // Only read daily equity / backtest judging once the run has enough evidence to be retired for losses.
+      if (!reason && loserMature(trades.length, days)) {
+        const daily = judgedT(
+          this.judging.forward({ id, capital: t.run.capital, started_at: t.startedAt }, since, now),
+          this.judging.backtestFor({ agent_id: t.agent.id, epic: t.epic, leverage: t.leverage, code_hash: t.agent.codeHash }, now)?.daily,
+        );
+        if (daily <= LIFECYCLE.RETIRE_TSTAT) reason = 'losing virtual evidence';
+      }
       if (!reason) continue;
       if (demoted && days < LIFECYCLE.REENTRY_DAYS) continue;
-      this.retireTrackedRun(id, t, row, now, reason);
+      this.retireTrackedRun(id, t, this.db.runMeta(id), now, reason);
     }
   }
 
@@ -880,6 +892,7 @@ export class Arena {
       this.cpu.measure('housekeeping', () => {
         this.db.pruneCandles(before);
         this.db.pruneLogs();
+        this.db.pruneDecisions(now);
         this.db.thinEquity(now);
       });
       // Stored picks survive a restart; a month that began while the machine was off is picked at the next hour.
@@ -889,6 +902,34 @@ export class Arena {
     } finally {
       this.housekeepingRunning = false;
     }
+  }
+
+  /** O(1) current position & pending-order snapshot for one run (broker order & reconcile paths). */
+  mirrorCandidateFor(runId: string): MirrorCandidate | undefined {
+    if (isShadow(runId)) return undefined;
+    const t = this.tracked.get(runId);
+    if (!t || t.run.status !== RUN_STATUS.RUNNING) return undefined;
+    const p = t.run.position;
+    return {
+      runId: t.run.runId,
+      epic: t.epic,
+      tier: t.leverage,
+      side: p?.side ?? null,
+      entry: p
+        ? {
+            size: p.size,
+            price: p.entryPrice,
+            time: p.entryTime,
+            stopLoss: p.stopLoss,
+            takeProfit: p.takeProfit,
+            trailingStop: p.trailingStop,
+            validUntil: p.validUntil,
+            closeAt: p.closeAt,
+          }
+        : null,
+      pendingOpen: t.run.pendingOpen,
+      score: 0,
+    };
   }
 
   /** Standard virtual runs for Capital slots; only mature evidence can earn a new assignment. */
@@ -979,7 +1020,6 @@ export class Arena {
     return {
       ready: this.ready,
       model: VIRTUAL_MODEL,
-      riskBackend,
       runCap: VIRTUAL_RUN_CAP,
       standardRuns: [...this.tracked.keys()].filter(id => !isShadow(id)).length,
       comparisonRuns: [...this.tracked.keys()].filter(isShadow).length,
@@ -1012,9 +1052,5 @@ export class Arena {
     });
     const p50s = epics.flatMap(e => (e.p50Ms === null ? [] : [e.p50Ms])).sort((a, b) => a - b);
     return { medianDelayMs: p50s.length ? p50s[Math.floor(p50s.length / 2)]! : null, epics };
-  }
-
-  runIdsForEpic(epic: string): string[] {
-    return [...this.tracked.values()].filter(t => t.epic === epic).map(t => t.run.runId);
   }
 }

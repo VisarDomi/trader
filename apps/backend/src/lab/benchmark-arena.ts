@@ -63,7 +63,7 @@ for (let i = 0; i < count; i++) {
   let engine = engines.get(p.epic);
   if (!engine) {
     const instrument = { ...getInstrument(p.epic) };
-    engine = new MarketEngine(instrument, null, true, !everyQuote);
+    engine = new MarketEngine(instrument, null, !everyQuote);
     engines.set(p.epic, engine);
   }
   const venue = venueFor(p.epic);

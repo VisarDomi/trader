@@ -13,7 +13,7 @@ import { ENGINE_VERSION } from '../engine/version.ts';
  * Results land in data/backtests/<window>/ and are pushed to the arena
  * (ARENA_URL, default http://127.0.0.1:4120).
  */
-import { existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadAgents } from '../engine/loader.ts';
 import { loadRoster, planRuns, type PlannedRun } from '../engine/roster.ts';
@@ -27,7 +27,7 @@ import {recordingSnapshot,TICK_MODE,type ReplayOptions} from './tick-tape.ts';
 import {DEFAULT_TICK_SEED,DEFAULT_TICKS_PER_MINUTE,SYNTHETIC_TICK_VERSION} from '../engine/synthetic-ticks.ts';
 
 const DEFAULT_WORKERS = 5;
-const RUNS_PER_JOB = 20;
+const RUNS_PER_JOB = 100;
 const PUSH_BATCH = 8;
 const ARENA_URL = process.env.ARENA_URL ?? 'http://127.0.0.1:4120';
 const coverageNotices=new Set<string>();
@@ -90,18 +90,13 @@ async function readResult(agentId: string, epic: string, leverage: number,window
   return (await Bun.file(path).json()) as BacktestResult;
 }
 
-function runJob(job: WorkerJob): Promise<BacktestResult[]> {
+function runJobOn(worker: Worker, job: WorkerJob): Promise<BacktestResult[]> {
   return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL('./worker.ts', import.meta.url).href);
     worker.onmessage = (event: MessageEvent<{ ok: boolean; results?: BacktestResult[]; error?: string }>) => {
-      worker.terminate();
       if (event.data.ok) resolve(event.data.results!);
       else reject(new Error(event.data.error));
     };
-    worker.onerror = err => {
-      worker.terminate();
-      reject(err);
-    };
+    worker.onerror = err => reject(err);
     worker.postMessage(job);
   });
 }
@@ -206,19 +201,26 @@ async function main(): Promise<void> {
   const started = Date.now();
   const queue = [...jobs];
   const workerLoop = async (): Promise<void> => {
-    for (let job = queue.shift(); job; job = queue.shift()) {
-      try {
-        const results = await runJob(job);
-        for (const r of results) {reportCoverage(r);await Bun.write(resultPath(r.agentId, r.epic, r.leverage,r.windowId), JSON.stringify(r));}
-        all.push(...results);
-        done++;
-        const secs = ((Date.now() - started) / 1000).toFixed(0);
-        console.log(`[${done}/${jobs.length}] ${job.epic}: ${results.length} agents in ${(results[0]?.durationMs ?? 0) / 1000}s (elapsed ${secs}s)`);
-        if (args.push) await pushResults(results);
-      } catch (err) {
-        failedJobs++;
-        console.error(`job ${job.epic} [${job.runs.map(r => `${r.agentId}@${r.leverage}`).join(', ')}] failed:`, err);
+    let worker = new Worker(new URL('./worker.ts', import.meta.url).href);
+    try {
+      for (let job = queue.shift(); job; job = queue.shift()) {
+        try {
+          const results = await runJobOn(worker, job);
+          for (const r of results) {reportCoverage(r);await Bun.write(resultPath(r.agentId, r.epic, r.leverage,r.windowId), JSON.stringify(r));}
+          all.push(...results);
+          done++;
+          const secs = ((Date.now() - started) / 1000).toFixed(0);
+          console.log(`[${done}/${jobs.length}] ${job.epic}: ${results.length} agents in ${(results[0]?.durationMs ?? 0) / 1000}s (elapsed ${secs}s)`);
+          if (args.push) await pushResults(results);
+        } catch (err) {
+          failedJobs++;
+          console.error(`job ${job.epic} [${job.runs.map(r => `${r.agentId}@${r.leverage}`).join(', ')}] failed:`, err);
+          worker.terminate();
+          worker = new Worker(new URL('./worker.ts', import.meta.url).href);
+        }
       }
+    } finally {
+      worker.terminate();
     }
   };
   await Promise.all(Array.from({ length: Math.min(args.workers, jobs.length) }, workerLoop));
@@ -227,8 +229,3 @@ async function main(): Promise<void> {
 }
 
 if (import.meta.main) await main();
-
-export function listCachedResults(): string[] {
-  const RESULTS_DIR=join(DATA_DIR,'backtests',STANDARD_WINDOW.id);
-  return existsSync(RESULTS_DIR) ? readdirSync(RESULTS_DIR) : [];
-}

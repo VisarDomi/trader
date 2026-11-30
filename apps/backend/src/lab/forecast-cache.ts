@@ -73,10 +73,6 @@ export class ForecastTable {
     await Bun.write(path, buf);
   }
 
-  has(time: number): boolean {
-    return this.index.has(time);
-  }
-
   get(time: number, horizon: number): Forecast | null {
     const i = this.index.get(time);
     if (i === undefined || horizon > this.horizon) return null;

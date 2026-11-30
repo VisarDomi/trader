@@ -22,6 +22,7 @@ export async function readPath(epic:string,from:number,through:number,spoolPath:
   });
   if(existsSync(spoolPath)){
     const db=new Database(spoolPath,{readonly:true});
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA cache_size = -8192;');
     try{
       const journal=(db.query<any,[]>('SELECT value FROM meta WHERE key=\'journalId\'').get())?.value;
       const latest=quotes.filter(q=>q.journalId===journal).reduce((n,q)=>Math.max(n,q.id),0);

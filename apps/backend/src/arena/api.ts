@@ -70,7 +70,7 @@ export function startApi(arena: Arena, port: number, token: string): ReturnType<
     catch(error){return json({error:error instanceof Error?error.message:'invalid costs'},400);}
   },true);
 
-  add(METHOD_GET, '/api/health', () => json({ ok: true, ready: arena.ready, time: Date.now() }));
+  add(METHOD_GET, '/api/health', () => json({ ok: true, ready: arena.ready, streamConnected: arena.stream?.connected ?? false, time: Date.now() }));
   add(METHOD_GET, TICK_API.STATUS, () => json(arena.tickJournal?.status() ?? null));
   add(METHOD_GET,TICK_API.STORAGE,()=>json(db.getSetting('ticks.storage',null)));
   add(METHOD_POST,TICK_API.STORAGE,async req=>{const report=await req.json() as {at:number;totalBytes:number;budgetBytes:number};if(![report.at,report.totalBytes,report.budgetBytes].every(Number.isFinite))return json({error:'invalid storage report'},400);db.setSetting('ticks.storage',report);return json({ok:true});},true);
@@ -412,14 +412,18 @@ function leaderboard(arena: Arena, kind: typeof RUN_KIND.DEMO | typeof RUN_KIND.
       .map(r => [runKey(r.agent_id, r.epic, r.leverage ?? 0), r]),
   );
   const rows=kind===RUN_KIND.DEMO&&!includeRetired&&standardOnly?demoRows:runsOf(kind,includeRetired,kind===RUN_KIND.DEMO&&standardOnly);
-  return rows.filter(r=>(!scenario||scenario==='all'||(r.extra?JSON.parse(r.extra).scenario??'standard':'standard')===scenario)).map(r => {
-    const activeForward = forward.get(runKey(r.agent_id, r.epic, r.leverage ?? 0));
+  const out: LeaderboardRow[] = [];
+  for (const r of rows) {
     const extra = r.extra ? JSON.parse(r.extra) : {};
+    const rowScenario: string = extra.scenario ?? 'standard';
+    if (scenario && scenario !== 'all' && rowScenario !== scenario) continue;
+    const activeForward = forward.get(runKey(r.agent_id, r.epic, r.leverage ?? 0));
     const a = agents.get(r.agent_id);
     const bt = kind === RUN_KIND.DEMO ? backtests.get(runKey(r.agent_id, r.epic, r.leverage ?? 0)) : undefined;
+    const btExtra = bt?.extra ? JSON.parse(bt.extra) : null;
     const evaluation=evidence&&!isShadow(r.id)?evidence.forRun(r,now):undefined;
     const dependency=r.kind===RUN_KIND.DEMO&&!r.retired&&a?.uses_forecast?arena.forecastAvailability?.evidence(demotions[r.id]?.at??r.started_at,now):undefined;
-    return {
+    out.push({
       runId: r.id,
       agentId: r.agent_id,
       name: a?.name ?? r.agent_id,
@@ -445,8 +449,8 @@ function leaderboard(arena: Arena, kind: typeof RUN_KIND.DEMO | typeof RUN_KIND.
             metrics: bt.metrics ? compactMetrics(bt.metrics) : null,
             codeHash: bt.code_hash,
             sameCode: bt.code_hash === r.code_hash,
-            sameEngine:bt.extra?JSON.parse(bt.extra).engineVersion===ENGINE_VERSION:false,
-            data:bt.extra?JSON.parse(bt.extra).data??null:null,
+            sameEngine: btExtra ? btExtra.engineVersion === ENGINE_VERSION : false,
+            data: btExtra?.data ?? null,
           }
         : null,
       mirrored: mirrored.has(r.id),
@@ -467,17 +471,16 @@ function leaderboard(arena: Arena, kind: typeof RUN_KIND.DEMO | typeof RUN_KIND.
               : mirrored.has(r.id)
                 ? STAGE.DEMO
                 : STAGE.VIRTUAL,
-      scenario: extra.scenario ?? 'standard',
+      scenario: rowScenario,
       comparisonOnly: isShadow(r.id),
       ...(extra.demoAdmission ? { demoAdmission: extra.demoAdmission } : {}),
       stageReason:
         kind === RUN_KIND.BACKTEST
           ? backtestGate(r, a?.code_hash ?? r.code_hash, a?.slug ?? r.agent_id).reason
-          : r.extra
-            ? (JSON.parse(r.extra).demotionReason ?? JSON.parse(r.extra).gate ?? '')
-            : '',
-    };
-  });
+          : (extra.demotionReason ?? extra.gate ?? ''),
+    });
+  }
+  return out;
 }
 
 function demoLeaderboard(arena: Arena, rows: LeaderboardRow[], evidence?:AgentEvidenceService,scoped=false): LeaderboardRow[] {
@@ -559,39 +562,14 @@ function executionParity(arena: Arena) {
   const timed = opens.filter(d => d.confirmed_time && d.decision_time);
   return {
     accountCashflows: arena.db.cashflowSummary(),
-    deals: deals.length,
     openFills: opens.length,
     failed: deals.filter(d => d.status === 'failed').length,
     unpricedCloses: deals.filter(d => d.status === 'closed' && d.pnl === null).length,
     adverseOpenSlippageBpsP50: percentile(slippage, 0.5),
     adverseOpenSlippageBpsP95: percentile(slippage, 0.95),
     timedDeals: timed.length,
-    barToDecisionP95Ms: percentile(
-      timed.filter(d => d.bar_close_time).map(d => d.decision_time! - d.bar_close_time!),
-      0.95,
-    ),
-    virtualQueueP95Ms: percentile(
-      timed.filter(d => d.virtual_fill_time).map(d => d.virtual_fill_time! - d.decision_time!),
-      0.95,
-    ),
-    brokerQueueP95Ms: percentile(
-      timed.filter(d => d.virtual_fill_time).map(d => d.sent_time! - d.virtual_fill_time!),
-      0.95,
-    ),
-    postResponseP95Ms: percentile(
-      timed.filter(d => d.accepted_time).map(d => d.accepted_time! - d.sent_time!),
-      0.95,
-    ),
     decisionToConfirmP95Ms: percentile(
       timed.map(d => d.confirmed_time! - d.decision_time!),
-      0.95,
-    ),
-    queueToSendP95Ms: percentile(
-      timed.map(d => d.sent_time! - d.decision_time!),
-      0.95,
-    ),
-    sendToConfirmP95Ms: percentile(
-      timed.map(d => d.confirmed_time! - d.sent_time!),
       0.95,
     ),
     limitations: [
@@ -623,7 +601,7 @@ function agentJson(a: AgentRow) {
   };
 }
 
-function runSummary(r: RunRow) {
+function buildRunSummary(r: RunRow, compact: boolean) {
   return {
     id: r.id,
     kind: r.kind,
@@ -638,15 +616,16 @@ function runSummary(r: RunRow) {
     startedAt: r.started_at,
     updatedAt: r.updated_at,
     endedAt: r.ended_at,
-    metrics: r.metrics ? (JSON.parse(r.metrics) as RunMetrics) : null,
+    metrics: r.metrics ? (compact ? compactMetrics(r.metrics) : (JSON.parse(r.metrics) as RunMetrics)) : null,
   };
 }
 
+function runSummary(r: RunRow) {
+  return buildRunSummary(r, false);
+}
+
 function compactRunSummary(r: RunRow) {
-  return {
-    ...runSummary(r),
-    metrics: r.metrics ? compactMetrics(r.metrics) : null,
-  };
+  return buildRunSummary(r, true);
 }
 
 function json(data: unknown, status = 200): Response {

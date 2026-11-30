@@ -106,10 +106,11 @@ export class QuoteStream {
       const receivedAt = Date.now();
       this.lastMessageAt = receivedAt;
       if (!this.gotMessage) this.firstMessage(receivedAt);
-      recordStream(new TextEncoder().encode(String(event.data)).byteLength);
+      const raw = typeof event.data === 'string' ? event.data : String(event.data);
+      recordStream(Buffer.byteLength(raw));
       let msg: { destination?: string; status?: string; payload?: Record<string, unknown> };
       try {
-        msg = JSON.parse(String(event.data));
+        msg = JSON.parse(raw);
       } catch {
         return;
       }

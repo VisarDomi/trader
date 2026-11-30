@@ -2,7 +2,7 @@
  import{page}from'$app/state';
  import{replaceState}from'$app/navigation';
  import{enhance}from'$app/forms';
- import{usd,pct,pctPlain,num,utc,sign,duration}from'$lib/format';
+ import{usd,pct,pctPlain,num,utc,sign}from'$lib/format';
  import TimeChart from'$lib/components/TimeChart.svelte';
  import ValueBars from'$lib/components/ValueBars.svelte';
  import TradeInspector from'$lib/components/TradeInspector.svelte';

@@ -1,6 +1,7 @@
 import{error,fail}from'@sveltejs/kit';
 import{arena}from'$lib/server/arena';
 import{inspection,type Inspection}from'$lib/server/inspection';
+import{invalidateNativeCache}from'$lib/server/native/load';
 export async function load({params,url}){
  try{
   const run=await arena.run(params.id),stage=run.kind==='backtest'?'backtest':url.searchParams.get('stage')==='capital'?'capital':'virtual';
@@ -24,6 +25,7 @@ export const actions={
   const confirmed=form.get('confirmed')==='true';
   try{
    await arena.setStage(params.id,target,confirmed);
+   invalidateNativeCache();
    return{ok:true,message:target==='real'?'Promoted to Real USD account on Hetzner.':target==='demo'?'Moved to Capital demo.':target==='virtual'?'Demoted to Paper.':'Demoted to Backtest.'};
   }catch(e){return fail(400,{ok:false,message:e instanceof Error?e.message:String(e)})}
  },

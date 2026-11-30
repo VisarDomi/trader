@@ -95,11 +95,6 @@ export class BarSeries {
     this.cache.reset();
   }
 
-  /** The bar being built right now (not closed). */
-  partial(): Bar | null {
-    return this.current;
-  }
-
   private emit(): Bar {
     const bar = this.current!;
     this.current = null;

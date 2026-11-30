@@ -63,8 +63,3 @@ export function accountLeverages(tier: number): Record<string, number> {
   for (const [cls, name] of Object.entries(CAPITAL_LEVERAGE_CLASS)) out[name] = Math.min(tier, MAX_LEVERAGE[cls as AssetClass]);
   return out;
 }
-
-/** "1:200" */
-export function leverageLabel(tier: number): string {
-  return `1:${tier}`;
-}

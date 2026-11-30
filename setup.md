@@ -52,8 +52,8 @@ conversation. Then read only what your task needs:
 
 ## Who does what
 
-- **Coding agents own the repository and the running process:** every file (`AGENTS.md`, `README.md` and
-  `test.txt` included), the agents, deploys, the lifecycle and its rules. Decide, act and record why in
+- **Coding agents own the repository and the running process:** every file (`AGENTS.md` and `README.md`
+  included), the agents, deploys, the lifecycle and its rules. Decide, act and record why in
   the journal or `apps/backend/DECISIONS.md`; do not wait for approval.
 - **The user guides the project** (direction, priorities) and gives **physical help**: Capital.com
   accounts and credentials, hardware, anything only a person can do. Contact them only for that, by

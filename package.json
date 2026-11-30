@@ -2,7 +2,16 @@
 	"name": "trader",
 	"private": true,
 	"workspaces": [
-		"packages/*",
-		"apps/*"
-	]
+		"packages/shared",
+		"apps/backend",
+		"apps/ui"
+	],
+	"scripts": {
+		"test": "npm run test:backend && npm run test:ui && npm run test:ops",
+		"test:backend": "cd apps/backend && bun test",
+		"test:ui": "cd apps/ui && bun test",
+		"test:ops": "cd ops/lab && python3 -m unittest discover",
+		"typecheck": "cd apps/backend && bun run typecheck && cd ../ui && npm run check",
+		"check": "npm run typecheck && npm run test"
+	}
 }
