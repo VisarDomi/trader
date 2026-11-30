@@ -1,8 +1,8 @@
 /**
  * Runs beside the arena's main thread and looks at it while it is blocked. The main thread writes a heartbeat
  * into shared memory every second; when the heartbeat is late, this worker reads the main thread's current
- * system call, the file it is acting on and the kernel function it sleeps in from /proc, once a second, and
- * posts each sample. Only a second thread can see where a blocked thread is.
+ * system call, the file it is acting on, the kernel function it sleeps in from /proc and the SQL statement it is
+ * running (sql-label.ts), once a second, and posts each sample. Only a second thread can see where a blocked thread is.
  */
 import { readFileSync, readlinkSync } from 'node:fs';
 import { describeSample, type ProbeSample } from './stall-probe.ts';
@@ -12,8 +12,9 @@ const LATE_MS = 2_500;
 const SAMPLE_MS = 1_000;
 const MAX_SAMPLES = 60;
 
-self.onmessage = (e: MessageEvent<{ heartbeat: SharedArrayBuffer; tid: number }>) => {
+self.onmessage = (e: MessageEvent<{ heartbeat: SharedArrayBuffer; tid: number; statement?: SharedArrayBuffer }>) => {
   const beat = new Float64Array(e.data.heartbeat);
+  const statement = e.data.statement ? new Int32Array(e.data.statement) : null;
   const task = `/proc/self/task/${e.data.tid}`;
   let lastSample = 0;
   let taken = 0;
@@ -26,7 +27,9 @@ self.onmessage = (e: MessageEvent<{ heartbeat: SharedArrayBuffer; tid: number }>
     if (now - lastSample < SAMPLE_MS || taken >= MAX_SAMPLES) return;
     lastSample = now;
     taken++;
-    self.postMessage(sample(task, now));
+    const s = sample(task, now);
+    if (statement) s.statement = Atomics.load(statement, 0);
+    self.postMessage(s);
   }, 250);
 };
 

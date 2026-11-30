@@ -47,11 +47,12 @@ import { RUN_STATUS } from '../engine/run.ts';
 import type { Candle } from '../engine/series.ts';
 import type { BrokerMirror, MirrorCandidate } from './broker.ts';
 import type { ArenaDB } from './db.ts';
-import { RUN_KIND } from './db.ts';
+import { CANDLES_BEFORE_SQL, EQUITY_TAIL_SQL, RUN_KIND } from './db.ts';
 import { Rates } from './rates.ts';
 import { LiveForecastProvider } from './forecast-client.ts';
 import { QuoteStream } from './stream.ts';
 import type { TickJournal } from './tick-journal.ts';
+import type { DiskWorker } from './disk.ts';
 import {TICK_SOURCE,type Tick} from '../engine/ticks.ts';
 import {ENGINE_VERSION} from '../engine/version.ts';
 import { riskBackend } from '../engine/risk-native.ts';
@@ -81,7 +82,12 @@ export interface ArenaOptions {
   /** Offline replay and capacity verification: never starts sockets, timers or forecast calls. */
   live?: boolean;
   tickJournal?: TickJournal;
+  /** Reads cold pages of arena.db before the main thread writes them (disk.ts). */
+  disk?: DiskWorker | null;
 }
+
+/** Longest a write waits for its pages to be warmed; past it the write reads them itself. */
+const WARM_TIMEOUT_MS = 30_000;
 
 interface Tracked {
   startedAt: number;
@@ -96,6 +102,7 @@ interface Tracked {
 export class Arena {
   readonly db: ArenaDB;
   readonly tickJournal: TickJournal | null;
+  readonly disk: DiskWorker | null;
   private readonly client: CapitalClient;
   readonly forecasts: LiveForecastProvider;
   readonly forecastAvailability: ForecastAvailability;
@@ -146,6 +153,7 @@ export class Arena {
     this.loopDelay.enable();
     this.db = opts.db;
     this.tickJournal = opts.tickJournal ?? null;
+    this.disk = opts.disk ?? null;
     this.client = opts.dataClient;
     this.forecasts = new LiveForecastProvider(opts.forecasterUrl);
     this.forecastAvailability = new ForecastAvailability(opts.db);
@@ -662,8 +670,11 @@ export class Arena {
           this.db.event('warn', 'arena', `candle poll failed for ${epic}: ${err instanceof Error ? err.message : err}`);
         }
       }
+      // The hour's equity points go to a page per run, most of them evicted since the last hour on a busy PC.
+      if (this.disk && Math.floor(Date.now() / HOUR_MS) * HOUR_MS !== this.lastHourWritten)
+        await this.disk.warm(EQUITY_TAIL_SQL, [...this.tracked.keys()].map(id => [id]), WARM_TIMEOUT_MS);
       this.persistAll(false);
-      this.housekeeping(now);
+      await this.housekeeping(now);
       this.lastPollMs = performance.now() - started;
       this.maxPollMs = Math.max(this.maxPollMs, this.lastPollMs);
     } catch (err) {
@@ -845,11 +856,20 @@ export class Arena {
     }
   }
 
-  private housekeeping(now: number): void {
+  private async housekeeping(now: number): Promise<void> {
     if (now % HOUR_MS < MINUTE_MS + POLL_OFFSET_MS * 2) {
+      const before = now - (HISTORY_DAYS + 5) * DAY_MS;
+      const thinning = this.db.equityThinningDue(now);
+      if (this.disk) {
+        // The rows these statements delete are the oldest in their tables: read them off the main thread first.
+        const epics = [...this.engines.keys()].map(epic => [epic, before]);
+        await this.disk.warm(CANDLES_BEFORE_SQL('candles'), epics, WARM_TIMEOUT_MS);
+        await this.disk.warm(CANDLES_BEFORE_SQL('stream_candles'), epics, WARM_TIMEOUT_MS);
+        if (thinning) await this.disk.warm(thinning.warmSql, [thinning.params], WARM_TIMEOUT_MS);
+      }
       // Measured as wall time: these statements wait on disk reads, not CPU.
       this.cpu.measure('housekeeping', () => {
-        this.db.pruneCandles(now - (HISTORY_DAYS + 5) * DAY_MS);
+        this.db.pruneCandles(before);
         this.db.pruneLogs();
         this.db.thinEquity(now);
       });

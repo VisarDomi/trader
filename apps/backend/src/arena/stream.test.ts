@@ -8,3 +8,52 @@ test('an invalid future/stale quote cannot poison the stream watermark or block 
  send(3600000);send(-60000);send(0);send(-1);send(0);
  expect(quotes).toHaveLength(2);expect(stream.lastQuote.get('US500')!.time).toBe(t);
 });
+
+test('silent sockets during Capital maintenance reuse the session and log once, then once on recovery', async () => {
+  class FakeSocket {
+    static OPEN = 1;
+    static all: FakeSocket[] = [];
+    readyState = 1;
+    onopen: (() => void) | null = null;
+    onmessage: ((e: { data: string }) => void) | null = null;
+    onclose: ((e: { code: number }) => void) | null = null;
+    onerror: (() => void) | null = null;
+    sent: string[] = [];
+    constructor() {
+      FakeSocket.all.push(this);
+    }
+    send(s: string) {
+      this.sent.push(s);
+    }
+    close() {}
+  }
+  const real = globalThis.WebSocket;
+  (globalThis as any).WebSocket = FakeSocket;
+  try {
+    let sessions = 0;
+    const client = { ensureSession: async () => void sessions++, tokens: () => ({ cst: 'c', securityToken: 's' }) } as unknown as CapitalClient;
+    const logs: string[] = [];
+    const stream = new QuoteStream(client, ['US500'], () => {}, (level, msg) => logs.push(`${level}: ${msg}`));
+    (stream as any).scheduleReconnect = () => {};
+    for (let i = 0; i < 3; i++) {
+      await (stream as any).connect();
+      const ws = FakeSocket.all.at(-1)!;
+      ws.onopen!();
+      ws.onclose!({ code: 1006 });
+    }
+    await (stream as any).connect();
+    const ws = FakeSocket.all.at(-1)!;
+    ws.onopen!();
+    ws.onmessage!({ data: JSON.stringify({ destination: 'marketData.subscribe', status: 'OK' }) });
+    ws.onclose!({ code: 1006 });
+    expect(sessions).toBe(4);
+    expect(logs).toEqual([
+      'info: stream connected, subscribed to 1 instruments',
+      'warn: stream closed (code 1006) before its first message; reconnecting, and counting further silent sockets',
+      expect.stringMatching(/^info: stream receiving again, subscribed to 1 instruments, after 3 sockets closed without a message over 0 min$/),
+      'warn: stream closed (code 1006); reconnecting',
+    ]);
+  } finally {
+    globalThis.WebSocket = real;
+  }
+});

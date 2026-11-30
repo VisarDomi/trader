@@ -152,6 +152,7 @@ export function startApi(arena: Arena, port: number, token: string): ReturnType<
   add(METHOD_GET, '/api/execution', () =>
     json({
       virtual: arena.executionStatus(),
+      disk: arena.disk?.status() ?? null,
       network: networkStats(),
       parity: executionParity(arena),
     }),

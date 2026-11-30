@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { BrokerMirror, BROKER_SETTINGS, NOTE_CLOSE_UNCONFIRMED, type MirrorCandidate } from './broker.ts';
+import { BrokerMirror, BROKER_SETTINGS, NOTE_CLOSE_UNCONFIRMED, confirmationMismatch, type MirrorCandidate } from './broker.ts';
 import { ArenaDB, DEAL_STATUS } from './db.ts';
 import { CapitalApiError, type CapitalClient } from '../capital/client.ts';
 const RUN = 'demo:fixture:EURUSD:x1:hash';
@@ -536,4 +536,15 @@ test('a close that finds the deal gone is the broker\'s, unless an earlier close
     expect(db.dealsForRun(RUN).map(d => d.note)).toContain('paper stop_loss decided; already closed at broker');
     expect(counts().deletes).toBe(3);
   } finally { mirror.stop(); db.db.close(); }
+});
+
+test('a mismatched close confirmation is described field by field', () => {
+  const deal = { epic: 'GBPUSD', direction: 'SELL', size: 5300, dealId: 'd1' };
+  expect(
+    confirmationMismatch(
+      { dealStatus: 'ACCEPTED', epic: 'GBPUSD', direction: 'SELL', size: 2000, dealId: 'd2', affectedDeals: [{ dealId: 'd3', status: 'FULLY_CLOSED' }], level: 1.31 },
+      deal,
+    ),
+  ).toBe('size 2000 ≠ 5300, deal ids [d2, d3:FULLY_CLOSED] ≠ d1, level 1.31');
+  expect(confirmationMismatch({ dealStatus: 'ACCEPTED', epic: 'GBPUSD', direction: 'SELL', size: 5300, dealId: 'd1' }, deal)).toBe('no field differs');
 });

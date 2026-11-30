@@ -14,6 +14,10 @@ feed, not an exchange trade tape or a promise to observe ticks during an outage.
 
 - Arena: a separate WAL SQLite transfer spool (`ticks.db`) beside `arena.db`, batches flushed every 250 ms and on
   graceful shutdown. Connection/session boundaries expose outages; a crash leaves an interrupted session.
+  A disk worker thread fsyncs the spool's WAL after each batch and checkpoints it (`src/arena/disk.ts`), so a busy
+  disk never holds up the arena's main thread; the export serves only ticks up to the last completed fsync, so the
+  archive never holds a tick a power loss could remove from the spool. Without the worker each commit fsyncs itself
+  (synchronous=FULL).
 - Lab: **one permanent PostgreSQL copy** in `tick_chunks`. Per-instrument columnar deltas are gzipped;
   scaled prices are used only when exact round-trip is possible, otherwise IEEE doubles are retained.
   Bid/ask, times, sequence gaps and duplicate ticks are lossless. Checksums and full read-back equality

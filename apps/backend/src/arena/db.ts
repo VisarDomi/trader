@@ -308,6 +308,13 @@ const MAX_LOGS_PER_RUN = 300;
 const MAX_EVENTS = 5000;
 /** Hourly equity is thinned to daily points up to this time (ms). */
 const EQUITY_THINNED_KEY = 'equity.thinnedThrough';
+/** Hourly points in [from, cutoff) of the demo runs alive then; parameters from, cutoff, cutoff, from. */
+const EQUITY_THINNED_ROWS = `t >= ? AND t < ? AND (t % 86400000) != 0
+  AND run_id IN (SELECT id FROM runs WHERE kind = 'demo' AND started_at < ? AND (ended_at IS NULL OR ended_at >= ?))`;
+/** Reads the page an hourly equity point for this run is written to (parameter: run id). */
+export const EQUITY_TAIL_SQL = `SELECT t FROM equity WHERE run_id = ? ORDER BY t DESC LIMIT 1`;
+/** Reads the oldest candles, the ones the hourly prune deletes (parameters: epic, before). */
+export const CANDLES_BEFORE_SQL = (table: 'candles' | 'stream_candles') => `SELECT count(*) FROM ${table} WHERE epic = ? AND t < ?`;
 
 export class ArenaDB {
   readonly db: Database;
@@ -392,6 +399,20 @@ export class ArenaDB {
 
   tx<T>(fn: () => T): T {
     return this.db.transaction(fn)();
+  }
+
+  /** A disk worker checkpoints this database (disk.ts), so no commit on the main thread runs one and its fsyncs. */
+  useBackgroundCheckpoints(): void {
+    this.db.exec('PRAGMA wal_autocheckpoint = 0');
+  }
+
+  /** Back to SQLite's own checkpoints after every 1,000 WAL pages (the disk worker stopped). */
+  useForegroundCheckpoints(): void {
+    this.db.exec('PRAGMA wal_autocheckpoint = 1000');
+  }
+
+  checkpoint(): void {
+    this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
   }
 
   // ------------------------------------------------------------------ agents
@@ -816,17 +837,22 @@ export class ArenaDB {
    * for 4,300 runs) while the arena's only thread waits, so it runs daily, not hourly.
    */
   thinEquity(now: number): void {
+    const due = this.equityThinningDue(now);
+    if (!due) return;
+    this.db.query(`DELETE FROM equity WHERE ${EQUITY_THINNED_ROWS}`).run(...due.params);
+    this.setSetting(EQUITY_THINNED_KEY, due.cutoff);
+  }
+
+  /**
+   * The next thinning pass, if one is due: `warmSql` with `params` reads exactly the rows it deletes, so a disk
+   * worker can bring those month-old pages into the cache before the main thread deletes them.
+   */
+  equityThinningDue(now: number): { cutoff: number; params: number[]; warmSql: string } | null {
     const cutoff = now - 30 * 86_400_000;
     // Without a mark the pass starts a week back: older hours were thinned by the full pass that preceded the mark.
     const from = this.getSetting<number>(EQUITY_THINNED_KEY, cutoff - 7 * 86_400_000);
-    if (cutoff - from < 86_400_000) return;
-    this.db
-      .query(
-        `DELETE FROM equity WHERE t >= ? AND t < ? AND (t % 86400000) != 0
-           AND run_id IN (SELECT id FROM runs WHERE kind = 'demo' AND started_at < ? AND (ended_at IS NULL OR ended_at >= ?))`,
-      )
-      .run(from, cutoff, cutoff, from);
-    this.setSetting(EQUITY_THINNED_KEY, cutoff);
+    if (cutoff - from < 86_400_000) return null;
+    return { cutoff, params: [from, cutoff, cutoff, from], warmSql: `SELECT run_id, t, equity FROM equity WHERE ${EQUITY_THINNED_ROWS}` };
   }
 
   /** Keep the latest backtest at its stable id; archive superseded source/engine versions with their full history. */

@@ -1289,14 +1289,15 @@ export class BrokerMirror {
           dealId: current.deal_id,
         })
       ) {
-        // Another deal's confirmation (seen once: an AUDUSD price on a EURUSD close whose broker stop had
-        // already filled). Keep the deal open: reconcile marks it closed at the broker if it is gone, or the
-        // next cycle closes it again.
+        // Another deal's confirmation: 30 times from 2026-11-12 to 11-29, mostly on the hour, sometimes for another
+        // market (an AUDUSD price on a EURUSD close). Every one of those deals was gone at the next try, so the close
+        // went through. Keep the deal open: reconcile marks it closed at the broker if it is gone, or the next
+        // cycle closes it again. The event lists what differed, which the evidence so far cannot tell.
         this.db.updateDeal(d.id, { note: NOTE_CLOSE_UNCONFIRMED });
         this.db.event(
           'warn',
           'broker',
-          `close of ${current.epic} for ${current.run_id} got a confirmation for ${conf.epic ?? 'another deal'}; left to reconcile`,
+          `close of ${current.epic} for ${current.run_id} got a confirmation for ${conf.epic ?? 'another deal'}; left to reconcile (${confirmationMismatch(conf, { epic: current.epic, direction, size: current.size, dealId: current.deal_id })})`,
         );
         return;
       }
@@ -1642,6 +1643,21 @@ export class BrokerMirror {
 /** Direction of the order that closes a position of this side. */
 export function closingDirection(side: Side): string {
   return side === 'long' ? DIRECTION_SELL : DIRECTION_BUY;
+}
+
+/** What a confirmation reports that differs from the deal: "size 2 ≠ 5300, deal ids [x] ≠ y, level 1.31". */
+export function confirmationMismatch(
+  conf: Confirmation,
+  deal: { epic: string; direction: string; size: number; dealId?: string | null },
+): string {
+  const out: string[] = [];
+  if (conf.epic !== deal.epic) out.push(`epic ${conf.epic ?? 'none'} ≠ ${deal.epic}`);
+  if (conf.direction !== deal.direction) out.push(`direction ${conf.direction ?? 'none'} ≠ ${deal.direction}`);
+  if (conf.size === undefined || Math.abs(conf.size - deal.size) > 1e-9) out.push(`size ${conf.size ?? 'none'} ≠ ${deal.size}`);
+  const ids = [conf.dealId, ...(conf.affectedDeals ?? []).map(d => `${d.dealId}:${d.status}`)].filter(Boolean);
+  if (deal.dealId && !ids.some(id => id!.split(':')[0] === deal.dealId)) out.push(`deal ids [${ids.join(', ')}] ≠ ${deal.dealId}`);
+  if (conf.level !== undefined) out.push(`level ${conf.level}`);
+  return out.join(', ') || 'no field differs';
 }
 
 export function confirmsDeal(

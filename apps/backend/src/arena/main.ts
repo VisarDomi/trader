@@ -20,6 +20,8 @@ import { BrokerMirror, DEFAULT_ACCOUNT_PREFIX } from './broker.ts';
 import { ArenaDB } from './db.ts';
 import { RealRemoteClient } from './real-remote.ts';
 import { TickJournal } from './tick-journal.ts';
+import { DiskWorker } from './disk.ts';
+import { installSqlLabels } from './sql-label.ts';
 
 const BROKER_OFF = 'off';
 /**
@@ -36,6 +38,8 @@ const dbPath = resolve(process.env.ARENA_DB ?? resolve(import.meta.dir, '..', '.
 const forecasterUrl = process.env.FORECASTER_URL ?? 'http://127.0.0.1:4130';
 const brokerPrefix = process.env.BROKER_ACCOUNT_PREFIX ?? DEFAULT_ACCOUNT_PREFIX;
 
+// Before any database opens: stall reports name the statement the main thread was blocked in.
+installSqlLabels();
 const db = new ArenaDB(dbPath);
 const creds = credentialsFromEnv();
 const pacer = new RequestPacer(ARENA_REQUEST_INTERVAL_MS);
@@ -58,7 +62,20 @@ const broker =
 
 const tickJournal = new TickJournal(resolve(dirname(dbPath),'ticks.db'), message => db.event('error','ticks',message));
 tickJournal.start();
-const arena = new Arena({ db, dataClient, forecasterUrl, broker, tickJournal });
+// Checkpoints, WAL fsyncs and cold reads run on worker threads, so a busy disk never stops the main thread.
+const diskLog = (source: string) => (level: 'info' | 'warn' | 'error', message: string) => db.event(level, source, message);
+const arenaDisk = DiskWorker.start(dbPath, diskLog('arena'));
+if (arenaDisk) {
+  db.useBackgroundCheckpoints();
+  arenaDisk.onDead = () => db.useForegroundCheckpoints();
+  arenaDisk.autoCheckpoint(10_000, () => db.checkpoint());
+}
+const ticksDisk = DiskWorker.start(tickJournal.path, diskLog('ticks'));
+if (ticksDisk) {
+  tickJournal.useBackgroundSync(ticksDisk);
+  ticksDisk.autoCheckpoint(60_000, () => tickJournal.checkpoint());
+}
+const arena = new Arena({ db, dataClient, forecasterUrl, broker, tickJournal, disk: arenaDisk });
 // Every Sharpe and Sortino the arena computes from here on measures returns above 3-month T-bills.
 useRiskFree((from, to) => arena.rates.cash(from, to));
 const api = startApi(arena, port, token);
@@ -71,7 +88,11 @@ function shutdown(signal: string): void {
   console.log(`${signal}: saving state`);
   db.event('info', 'arena', `shutting down (${signal})`);
   arena.stop();
+  // arena.db commits without fsync (synchronous=NORMAL): checkpointing syncs them before the process ends.
+  db.checkpoint();
   tickJournal.close();
+  ticksDisk?.stop();
+  arenaDisk?.stop();
   realRemote?.stop();
   broker?.stop();
   api.stop();

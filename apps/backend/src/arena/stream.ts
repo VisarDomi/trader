@@ -4,8 +4,13 @@ import { recordStream } from '../capital/telemetry.ts';
  * WebSocket. Quotes drive tick-precision stops and fill prices; 1-minute
  * candles come from the REST API instead (same source as the backtest history).
  *
- * Reconnects with back-off and fresh session tokens, and a watchdog forces a
- * reconnect when quotes stop arriving.
+ * Reconnects with back-off, and a watchdog forces a reconnect when quotes stop
+ * arriving. A reconnect reuses the session while it is fresh: during Capital's
+ * maintenance (Saturdays 06:00–08:00 UTC, daily around 22:00 UTC) the server
+ * accepts the socket, sends nothing and drops it after 60 s, and logging in
+ * again each time spent about 120 logins of the shared login every Saturday.
+ * Silent sockets are counted rather than logged one by one; the reconnect
+ * after one stays quick, so quotes resume within seconds of the window's end.
  */
 import type { CapitalClient } from '../capital/client.ts';
 import { STREAM_URL } from '../capital/client.ts';
@@ -35,6 +40,10 @@ export class QuoteStream {
   private lastMessageAt = 0;
   private correlation = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Sockets in a row that closed before their first message, and when the first of them opened. */
+  private silentCloses = 0;
+  private silentSince = 0;
+  private gotMessage = false;
   readonly lastQuote = new Map<string, LiveQuote>();
   connectedSince = 0;
   reconnects = 0;
@@ -68,7 +77,7 @@ export class QuoteStream {
   private async connect(): Promise<void> {
     if (this.stopped) return;
     try {
-      await this.client.login();
+      await this.client.ensureSession();
     } catch (err) {
       this.log('error', `stream login failed: ${err instanceof Error ? err.message : err}`);
       return this.scheduleReconnect();
@@ -79,6 +88,7 @@ export class QuoteStream {
     this.ws = ws;
     ws.onopen = () => {
       this.attempt = 0;
+      this.gotMessage = false;
       this.connectedSince = Date.now();
       this.lastMessageAt = Date.now();
       this.journal?.connected(this.epics, this.connectedSince);
@@ -89,12 +99,13 @@ export class QuoteStream {
           ws.send(JSON.stringify({ destination: DEST_PING, correlationId: String(++this.correlation), cst: t.cst, securityToken: t.securityToken }));
         }
       }, PING_INTERVAL_MS);
-      this.log('info', `stream connected, subscribed to ${this.epics.length} instruments`);
+      if (this.silentCloses === 0) this.log('info', `stream connected, subscribed to ${this.epics.length} instruments`);
     };
     ws.onmessage = event => {
       if (this.ws !== ws || this.stopped) return;
       const receivedAt = Date.now();
       this.lastMessageAt = receivedAt;
+      if (!this.gotMessage) this.firstMessage(receivedAt);
       recordStream(new TextEncoder().encode(String(event.data)).byteLength);
       let msg: { destination?: string; status?: string; payload?: Record<string, unknown> };
       try {
@@ -121,13 +132,27 @@ export class QuoteStream {
       this.journal?.disconnected(`socket closed (${event.code})`);
       if (this.ws === ws) this.ws = null;
       if (!this.stopped) {
-        this.log('warn', `stream closed (code ${event.code}); reconnecting`);
+        if (this.gotMessage) this.log('warn', `stream closed (code ${event.code}); reconnecting`);
+        else {
+          if (this.silentCloses++ === 0) {
+            this.silentSince = this.connectedSince;
+            this.log('warn', `stream closed (code ${event.code}) before its first message; reconnecting, and counting further silent sockets`);
+          }
+        }
         this.scheduleReconnect();
       }
     };
     ws.onerror = () => {
       // onclose follows and handles the reconnect.
     };
+  }
+
+  private firstMessage(now: number): void {
+    this.gotMessage = true;
+    if (this.silentCloses > 0) {
+      this.log('info', `stream receiving again, subscribed to ${this.epics.length} instruments, after ${this.silentCloses} sockets closed without a message over ${Math.round((now - this.silentSince) / 60_000)} min`);
+    }
+    this.silentCloses = 0;
   }
 
   private handleQuote(q: LiveQuote): void {

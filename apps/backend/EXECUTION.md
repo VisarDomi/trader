@@ -148,9 +148,15 @@ shared 120-day candle history. The live arena reports CPU by part in `/api/execu
 where the remaining cost lives (metrics, API, broker candidates). Every event-loop stall of 5 s or more is a
 warn event (`src/arena/stall-monitor.ts`) that splits it into the parts that ran, the process's CPU time, the
 time its cgroup waited for CPU, memory or I/O, and where a worker thread found the blocked main thread (system
-call, file and kernel wait point, sampled each second from /proc: `src/arena/stall-probe.ts`). So it names our
-code, contention from other workloads, swapping or a blocking call such as an fsync; `/api/execution` carries
-the count, the longest and the last one (`stalls`) and `eventLoopMaxMs`. What remains per quote is runs that are never
+call, file, kernel wait point and the SQL statement running, sampled each second from /proc and shared memory:
+`src/arena/stall-probe.ts`, `src/arena/sql-label.ts`). So it names our code, contention from other workloads,
+swapping or a blocking call such as an fsync; `/api/execution` carries the count, the longest and the last one
+(`stalls`) and `eventLoopMaxMs`. The disk work that used to block the main thread runs on one worker thread per
+database (`src/arena/disk.ts`, `disk` in `/api/execution` and in the tick status): WAL checkpoints of `arena.db`
+every 10 s and of `ticks.db` every minute, the tick spool's fsyncs, and reads that bring the pages a write is about
+to touch into the page cache (the hourly equity points, the hourly candle prune and the daily equity thinning).
+Other workloads on the PC keep its disk busy: before the worker, fsyncs held the main thread for up to 29 s and cold
+reads for up to 19 s (2026-11-27 → 30). What remains per quote is runs that are never
 idle: open positions, pending orders and agents with an `onTick` callback (they are processed on every quote
 even when the callback returns at once).
 

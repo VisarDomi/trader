@@ -4,6 +4,7 @@
  * is reported with the system call, the file and the kernel wait point that held it.
  */
 import { basename } from 'node:path';
+import { sqlSlot, sqlText } from './sql-label.ts';
 
 export interface ProbeSample {
   at: number;
@@ -14,6 +15,8 @@ export interface ProbeSample {
   wchan: string | null;
   /** R running, S sleeping, D uninterruptible (usually disk). */
   state: string;
+  /** The SQL statement the main thread was running (sql-label.ts), 0 for none. */
+  statement?: number;
   text: string;
 }
 
@@ -30,6 +33,12 @@ export function describeSample(s: ProbeSample): string {
   const name = SYSCALLS[s.syscall] ?? `syscall ${s.syscall}`;
   const file = FILE_SYSCALLS.has(s.syscall) && s.file ? `(${basename(s.file)})` : '';
   return `${name}${file}${s.wchan && s.wchan !== '0' ? ` in ${s.wchan}` : ''}${s.state === 'D' ? ' [D]' : ''}`;
+}
+
+/** The sample's text with the statement it was taken in: `pread64(arena.db) [D] in "SELECT …"`. */
+export function withStatement(s: ProbeSample): string {
+  const sql = s.statement ? sqlText(s.statement) : null;
+  return sql ? `${s.text} in "${sql}"` : s.text;
 }
 
 /** "fsync(arena.db) in jbd2_log_wait_commit [D] 20/26, running 6/26". */
@@ -53,10 +62,11 @@ export function startStallProbe(): { beat: () => void; samples: ProbeSample[]; s
     const samples: ProbeSample[] = [];
     const worker = new Worker(new URL('./stall-probe.worker.ts', import.meta.url).href);
     worker.onmessage = (e: MessageEvent<ProbeSample>) => {
+      e.data.text = withStatement(e.data);
       samples.push(e.data);
       if (samples.length > 600) samples.splice(0, samples.length - 600);
     };
-    worker.postMessage({ heartbeat, tid: process.pid });
+    worker.postMessage({ heartbeat, tid: process.pid, statement: sqlSlot.buffer });
     worker.unref?.();
     return { beat: () => (view[0] = Date.now()), samples, stop: () => worker.terminate() };
   } catch {

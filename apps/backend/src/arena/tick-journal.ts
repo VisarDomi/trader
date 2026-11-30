@@ -1,5 +1,13 @@
-/** Append-only quote spool, separate from arena state. Only lab-acknowledged rows can expire. */
+/**
+ * Append-only quote spool, separate from arena state. Only lab-acknowledged rows can expire.
+ *
+ * Every committed batch is made durable before the lab can read it. On its own the journal commits with
+ * synchronous=FULL, an fsync per batch on the arena's main thread. With a disk worker (useBackgroundSync) it
+ * commits without one and the worker fsyncs the WAL; export() serves only ticks up to the last completed fsync,
+ * so the archive never holds a tick that a power loss could take from the spool and hand out again.
+ */
 import { Database } from 'bun:sqlite';
+import type { DiskWorker } from './disk.ts';
 import { mkdirSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { CaptureSession, RecordedTick, TickExport } from '../engine/ticks.ts';
@@ -18,6 +26,11 @@ export class TickJournal {
   private timer: ReturnType<typeof setInterval> | null = null;
   private lastPrune = 0;
   private lastErrorAt = 0;
+  private disk: DiskWorker | null = null;
+  private syncing = false;
+  private flushedId = 0;
+  /** Highest tick id known to be on disk; the export limit while a disk worker syncs. */
+  private durableId = 0;
   lastError: string | null = null;
   lostTicks = 0;
   invalidMessages = 0;
@@ -45,6 +58,41 @@ export class TickJournal {
   }
   start(): void {
     this.timer ??= setInterval(() => this.flush(), FLUSH_MS);
+  }
+  /** Commits stop waiting for fsync; `disk` fsyncs the WAL and checkpoints instead. Reverts if the worker dies. */
+  useBackgroundSync(disk: DiskWorker): void {
+    this.flush();
+    this.durableId = this.flushedId = this.highWater();
+    this.db.exec('PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0');
+    this.disk = disk;
+    disk.onDead = () => this.foregroundSync();
+  }
+  private foregroundSync(): void {
+    this.disk = null;
+    this.syncing = false;
+    // FULL makes the next commit fsync the WAL, and with it every frame written before.
+    this.db.exec('PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=1000; PRAGMA wal_checkpoint(PASSIVE)');
+    this.durableId = this.flushedId;
+  }
+  private requestSync(): void {
+    const disk = this.disk;
+    if (!disk || this.syncing || this.flushedId <= this.durableId) return;
+    this.syncing = true;
+    const through = this.flushedId;
+    void disk.sync().then(r => {
+      if (this.disk !== disk) return;
+      this.syncing = false;
+      if (r.type === 'synced') this.durableId = Math.max(this.durableId, through);
+      else if (Date.now() - this.lastErrorAt > 60_000) {
+        this.lastErrorAt = Date.now();
+        this.log(`tick spool fsync failed: ${r.error}; export waits at ${this.durableId}`);
+      }
+      this.requestSync();
+    });
+  }
+  /** The export limit: ticks above it are committed but may not be on disk yet. */
+  private durable(): number {
+    return this.disk ? this.durableId : this.highWater();
   }
   connected(epics: readonly string[], now = Date.now()): void {
     this.disconnected('reconnected', now);
@@ -100,6 +148,8 @@ export class TickJournal {
       })();
       this.pending = [];
       this.lastError = null;
+      this.flushedId = Math.max(this.flushedId, batch.at(-1)!.id);
+      this.requestSync();
     } catch (e) {
       this.lastError = e instanceof Error ? e.message : String(e);
       // Retry a bounded buffer; make any unavoidable loss visible instead of exhausting shared RAM.
@@ -116,15 +166,16 @@ export class TickJournal {
   export(after: number, limit = TICK_EXPORT_LIMIT): TickExport {
     this.flush();
     if (!Number.isSafeInteger(after) || after < 0) throw new Error('invalid tick cursor');
+    const durable = this.durable();
     const ticks = this.db
       .query(
-        `SELECT id,session,epic,t time,received_at receivedAt,bid,ask,timestamp_fallback timestampFallback FROM ticks WHERE id>? ORDER BY id LIMIT ?`,
+        `SELECT id,session,epic,t time,received_at receivedAt,bid,ask,timestamp_fallback timestampFallback FROM ticks WHERE id>? AND id<=? ORDER BY id LIMIT ?`,
       )
-      .all(after, Math.max(1, Math.min(TICK_EXPORT_LIMIT, limit))) as RecordedTick[];
+      .all(after, durable, Math.max(1, Math.min(TICK_EXPORT_LIMIT, limit))) as RecordedTick[];
     const sessions = this.db
       .query(`SELECT id,started_at startedAt,ended_at endedAt,last_received_at lastReceivedAt,reason,epics FROM sessions ORDER BY id`)
       .all() as CaptureSession[];
-    return { journalId: this.journalId, highWater: this.highWater(), acknowledged: this.acknowledged(), ticks, sessions };
+    return { journalId: this.journalId, highWater: durable, acknowledged: this.acknowledged(), ticks, sessions };
   }
   recent(epic: string, from: number): RecordedTick[] {
     this.flush();
@@ -135,7 +186,7 @@ export class TickJournal {
       .all(epic, from) as RecordedTick[];
   }
   acknowledge(journalId: string, through: number): void {
-    if (journalId !== this.journalId || !Number.isSafeInteger(through) || through < this.acknowledged() || through > this.highWater())
+    if (journalId !== this.journalId || !Number.isSafeInteger(through) || through < this.acknowledged() || through > this.durable())
       throw new Error('invalid journal acknowledgement');
     this.db.query('UPDATE meta SET value=? WHERE key=?').run(String(through), 'ack');
   }
@@ -145,7 +196,12 @@ export class TickJournal {
     this.db
       .query('DELETE FROM ticks WHERE id IN (SELECT id FROM ticks WHERE id<=? AND received_at<? ORDER BY id LIMIT ?)')
       .run(this.acknowledged(), now - RETAIN_ACKED_MS, PRUNE_BATCH);
-    this.db.exec('PRAGMA wal_checkpoint(PASSIVE); PRAGMA incremental_vacuum(1000)');
+    // With a disk worker the checkpoint is its job (DiskWorker.autoCheckpoint).
+    this.db.exec(this.disk ? 'PRAGMA incremental_vacuum(1000)' : 'PRAGMA wal_checkpoint(PASSIVE); PRAGMA incremental_vacuum(1000)');
+  }
+  /** Main-thread checkpoint, for when the disk worker's has been outstanding too long. */
+  checkpoint(): void {
+    this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
   }
   private highWater(): number {
     return Math.max(Number((this.db.query('SELECT MAX(id) n FROM ticks').get() as { n: number | null }).n ?? 0), this.acknowledged());
@@ -167,6 +223,9 @@ export class TickJournal {
     return {
       journalId: this.journalId,
       highWater: this.highWater(),
+      durable: this.durable(),
+      backgroundSync: this.disk !== null,
+      disk: this.disk?.status() ?? null,
       acknowledged: this.acknowledged(),
       buffered: this.pending.length,
       lostTicks: this.lostTicks,
@@ -189,6 +248,9 @@ export class TickJournal {
   close(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    // The last commit fsyncs the WAL itself: the disk worker stops with the process.
+    if (this.disk) this.db.exec('PRAGMA synchronous=FULL');
+    this.disk = null;
     this.disconnected('graceful shutdown');
     this.db.close();
   }

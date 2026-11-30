@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { CapitalClient, DEMO_BASE_URL, REAL_BASE_URL, RequestPacer, CapitalApiError } from './client.ts';
+import { CapitalClient, DEMO_BASE_URL, REAL_BASE_URL, RequestPacer, CapitalApiError, LoginHold } from './client.ts';
 import { networkStats, route } from './telemetry.ts';
 
 test('default CapitalClient stays demo-only and only forLiveRealAccount targets REAL_BASE_URL', () => {
@@ -96,4 +96,18 @@ test('waiting orders take the next slot ahead of earlier background requests', a
   expect(requestPriority('DELETE', '/api/v1/positions/abc')).toBe(REQUEST_PRIORITY.ORDER);
   expect(requestPriority('GET', '/api/v1/confirms/ref')).toBe(REQUEST_PRIORITY.FOLLOW_UP);
   expect(requestPriority('GET', '/api/v1/prices/US500')).toBe(REQUEST_PRIORITY.BACKGROUND);
+});
+
+test('failed logins hold the next login for 2 s, doubling to 30 s, until one succeeds', () => {
+  const hold = new LoginHold();
+  const t = 1_000_000;
+  hold.check(t);
+  hold.failed(new Error('Capital.com 504 on /session'), t);
+  expect(() => hold.check(t + 1_999)).toThrow(/held 1 s after 1 failed logins \(last: Capital.com 504 on \/session\)/);
+  hold.check(t + 2_000);
+  for (let i = 0; i < 6; i++) hold.failed('timeout', t);
+  expect(() => hold.check(t + 29_999)).toThrow(/after 7 failed logins/);
+  hold.check(t + 30_000);
+  hold.succeeded();
+  hold.check(t);
 });

@@ -171,6 +171,37 @@ export function requestPriority(method: string, path: string): RequestPriority {
 /** Every client in this process shares the login limit. */
 const loginPacer = new RequestPacer(LOGIN_MIN_INTERVAL_MS);
 
+/** After a failed login, the next waits 2 s, doubling per failure up to 30 s. */
+const LOGIN_HOLD_MS = [2_000, 4_000, 8_000, 16_000, 30_000];
+
+/**
+ * Failed logins hold every client of this process: during Capital's 504 outage on 2026-11-28 07:24–07:39 UTC
+ * the stream, the data client and nine broker sessions each retried POST /session on their own schedule, and it
+ * ended with 429s for the whole login (shared with other apps). While the hold lasts a login fails at once.
+ */
+export class LoginHold {
+  private until = 0;
+  private failures = 0;
+  private lastError = '';
+
+  check(now = Date.now()): void {
+    if (now < this.until)
+      throw new Error(`Capital.com login held ${Math.ceil((this.until - now) / 1000)} s after ${this.failures} failed logins (last: ${this.lastError})`);
+  }
+
+  failed(err: unknown, now = Date.now()): void {
+    this.failures++;
+    this.lastError = (err instanceof Error ? err.message : String(err)).slice(0, 120);
+    this.until = now + LOGIN_HOLD_MS[Math.min(this.failures, LOGIN_HOLD_MS.length) - 1]!;
+  }
+
+  succeeded(): void {
+    this.failures = 0;
+    this.until = 0;
+  }
+}
+const loginHold = new LoginHold();
+
 export interface RequestHooks {
   sent?: () => void;
   accepted?: () => void;
@@ -221,6 +252,11 @@ export class CapitalClient {
     return { cst: this.cst, securityToken: this.securityToken };
   }
 
+  /** Logs in unless the session is fresh: any successful request keeps it alive for SESSION_REFRESH_MS. */
+  async ensureSession(): Promise<void> {
+    if (!this.cst || Date.now() - this.authedAt > SESSION_REFRESH_MS) await this.login();
+  }
+
   /** Authenticate (and re-select the chosen sub-account, if any). */
   async login(): Promise<void> {
     if (this.authPromise) return this.authPromise;
@@ -231,20 +267,33 @@ export class CapitalClient {
   }
 
   private async doLogin(): Promise<void> {
+    loginHold.check();
     await loginPacer.wait();
+    loginHold.check();
     await this.pacer.wait(REQUEST_PRIORITY.FOLLOW_UP);
-    const res = await measuredFetch(`${this.baseUrl}/api/v1/session`, {
-      method: 'POST',
-      headers: {
-        [HEADER_API_KEY]: this.creds.apiKey,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        identifier: this.creds.identifier,
-        password: this.creds.password,
-      }),
-    });
-    if (!res.ok) throw new CapitalApiError(res.status, await res.text(), '/session');
+    let res: Response;
+    try {
+      res = await measuredFetch(`${this.baseUrl}/api/v1/session`, {
+        method: 'POST',
+        headers: {
+          [HEADER_API_KEY]: this.creds.apiKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          identifier: this.creds.identifier,
+          password: this.creds.password,
+        }),
+      });
+    } catch (err) {
+      loginHold.failed(err);
+      throw err;
+    }
+    if (!res.ok) {
+      const err = new CapitalApiError(res.status, await res.text(), '/session');
+      loginHold.failed(err);
+      throw err;
+    }
+    loginHold.succeeded();
     this.cst = res.headers.get(HEADER_CST) ?? '';
     this.securityToken = res.headers.get(HEADER_SECURITY) ?? '';
     if (!this.cst || !this.securityToken) throw new Error('Capital.com auth: missing session tokens');
