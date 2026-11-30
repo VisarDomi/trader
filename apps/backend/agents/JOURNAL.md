@@ -5,6 +5,57 @@ Newest entry first. Written by the coding agent on each babysitter visit; the ru
 
 
 
+## 2026-11-30 (Mon, scheduled repo check) — disk waits leave the main thread; the stream stops logging in every minute
+
+- Checked services, unit logs, arena events, `bun run review`, `bun run twins`, the forecaster, the nightly lab
+  (11-28, 11-29 and 11-30 ran in about 50 min each, grid built 04:23 CET) and the tick archive for 2026-11-27 12:06
+  → 11-30 08:20 UTC. Watchdog: no alerts. No agent added, retired or tuned.
+- Event-loop stalls: 18 of 5 s or more (longest 28.8 s). Since 3b20436 none was at the hour boundary from
+  housekeeping's candle prune, but two kinds remained, both disk waits on the main thread while video encoding
+  and model serving kept the PC's disk and page cache busy (cgroup I/O waits up to 15 s):
+  - fsync (7 stalls, up to 28.8 s, plus one in WAL writes and one mixed): the tick spool committed with synchronous=FULL every 250 ms, and SQLite's
+    checkpoints of both databases ran inside main-thread commits. An fsync on ext4 waits for the journal to commit
+    other processes' data too.
+  - pread64 of cold pages (9 stalls, up to 26 s): the daily equity thinning (6.5 s on 11-28 12:01, 19 s on
+    11-29 13:00), the hour's equity points (5–7 s), two API requests, and two outside every measured part
+    (10.4 s on 11-29 06:25).
+  - Fixed (f019785, 6ab750c): one disk worker thread per database checkpoints it, fsyncs the tick spool's WAL and
+    reads the pages the hourly write, the hourly prune and the daily thinning are about to touch. The tick export
+    serves only ticks up to the last completed fsync, so the archive never holds a tick a power loss could take
+    back. On a copy with its pages evicted: the thinning delete took 5.2 s cold, 1.8 s after reading only its own
+    rows (rebalancing reads their neighbours), 0.4 s after reading each run's last two months on the worker (12.6 s
+    there); the hour's 4,276 equity points 1.5 s cold, 0.45 s warmed. Housekeeping no longer runs inside the minute
+    poll, so its reads cannot make a candle poll skip.
+  - Monitor for the stalls no part covered: each probe sample now names the SQL statement running
+    (`sql-label.ts`). Its first two reports, right after the deploy, named a 5.2 s equity read in the startup
+    evidence warm-up (now its own part, `evidence warm`) and a 5.3 s `/api/twins` query, mine from `bun run twins`:
+    the deal-to-trade join read every trade of the run for each deal. Indexed (3457f17): 3.1 s → 0.1 s on a copy,
+    0.12 s live.
+- Stream: Capital's maintenance (Saturdays 06:00–08:00 UTC, and 22:00–22:04 UTC daily) accepts the socket, sends
+  nothing and drops it after 60 s, every Saturday since 2026-10-17 (ticks.db sessions: 100–116 empty 60 s sessions
+  each Saturday, 3 each night). Each reconnect logged in again: about 120 POST /session on the shared login per
+  Saturday and 109 warn events this week. A reconnect now reuses a fresh session, and silent sockets are one warn
+  when they start and one info when quotes return. Crypto has no quotes in that window; that is Capital's.
+- Capital 504 outage 11-28 07:24–07:39 UTC (inside the maintenance window): candle polls, broker cycles, market
+  rules and the stream failed, and it ended in 429s on /session for the whole login. Every client retried its login
+  on its own schedule; a failed login now holds the process's next one 2 s, doubling to 30 s (`LoginHold`). The
+  real-money service shares the client code and keeps its deployed version until its next deploy.
+- "close … got a confirmation for …; left to reconcile": 30 times from 11-12 to 11-29, mostly on the hour; every
+  one of those deals was gone at the next try, so the close went through and only its close price was dropped
+  (twins pair through Capital's transactions, so they are unaffected). The evidence does not show which field
+  differed; the event now lists epic, direction, size, deal ids and level.
+- Twins (current engine, 14 days): 1,568 pairs, 78% agree, mean gap +0.05 bp. The CHECK line is
+  timesfm-drift/h4 US30 1:50 (7 pairs, −0.78 ± 0.36 bp, spread 0.61 bp). Of 130 judged runs, 2 have the demo
+  behind paper by 2 standard errors, about the 3 chance gives, against 14 ahead; read as chance, not a fault.
+- Checked and not ours: 404s on stock candle polls while their markets are closed (39 of the last 2,048 requests);
+  the night grid's US100 replay takes about three times US500's (2,053 s against 719 s), within the nightly window.
+- Verified after the last deploy (08:31 → 09:05 UTC): no stall of 5 s or more, 09:00 included (hour save 2.1 s,
+  housekeeping 0.8 s, startup evidence warm-up 1.0 s); 193 arena.db checkpoints and 7,745 tick-spool fsyncs on the
+  workers without a failure (longest 0.3 s and 1.1 s), the archive acknowledging through 93,562,775, `/api/twins`
+  0.12 s.
+- Next: the first weekday under the disk workers: no fsync or equity stall at 09:00–17:00 UTC, the daily thinning
+  at about 13:00 UTC under 1 s on the main thread, and what the statement labels name if anything stalls.
+
 ## 2026-11-27 (Fri, scheduled repo check) — the hourly stall was housekeeping reading cold pages
 
 - Checked services, unit logs, arena events, `/api/status`, twins and the forecaster for 2026-11-24 → 27. No agent
