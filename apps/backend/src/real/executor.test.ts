@@ -160,4 +160,37 @@ describe('RealExecutor (Hetzner single-agent USD lock)', () => {
     await expect(ex.start()).rejects.toThrow(/expected USD/);
     db.close();
   });
+
+  test('the minute poll catches up a weekend gap in windows Capital accepts', async () => {
+    const MIN = 60_000;
+    const { client } = mockLiveClient();
+    const now = Date.now();
+    const completedBefore = Math.floor(now / MIN) * MIN;
+    const friday = completedBefore - 2 * 24 * 60 * MIN; // last candle two days back: longer than one request may span
+    const reopened = completedBefore - 3 * MIN;
+    const requests: [number, number][] = [];
+    (client as unknown as { prices: unknown }).prices = async (_epic: string, _res: string, from: number, to: number, max: number) => {
+      requests.push([from, to]);
+      // Capital answers 400 error.invalid.max.daterange when the span holds more than `max` minutes.
+      if ((to - from) / MIN + 1 > max) throw new Error('Capital.com 400: {"errorCode":"error.invalid.max.daterange"}');
+      const bars = [];
+      for (let t = Math.max(from, reopened); t <= to; t += MIN) bars.push({ time: t, open: 1, high: 1, low: 1, close: 1, spread: 0, volume: 1 });
+      return bars;
+    };
+    const db = new RealDB(':memory:');
+    const ex = new RealExecutor(client, db, { accountId: USD_ID, live: false });
+    await ex.start();
+    await ex.assign({ runId: 'demo:visar-night/midday-200:US100:x200:h3', agentId: 'visar-night/midday-200', epic: 'US100', leverage: 200 }, true);
+    const inner = ex as unknown as { lastCandle: number; pollCandle(): Promise<void> };
+    inner.lastCandle = friday;
+    await inner.pollCandle();
+
+    expect(ex.status().lastError ?? null).toBeNull();
+    expect(requests.length).toBe(3);
+    for (const [from, to] of requests) expect((to - from) / MIN + 1).toBeLessThanOrEqual(1000);
+    expect(requests[0]![0]).toBe(friday + MIN);
+    expect(requests.at(-1)![1]).toBe(completedBefore - MIN);
+    expect(inner.lastCandle).toBe(completedBefore - MIN);
+    db.close();
+  });
 });

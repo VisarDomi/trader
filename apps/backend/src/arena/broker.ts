@@ -1289,10 +1289,10 @@ export class BrokerMirror {
           dealId: current.deal_id,
         })
       ) {
-        // Another deal's confirmation: 30 times from 2026-11-12 to 11-29, mostly on the hour, sometimes for another
-        // market (an AUDUSD price on a EURUSD close). Every one of those deals was gone at the next try, so the close
-        // went through. Keep the deal open: reconcile marks it closed at the broker if it is gone, or the next
-        // cycle closes it again. The event lists what differed, which the evidence so far cannot tell.
+        // Another deal's confirmation, mostly on the hour and sometimes for another market (an AUDUSD price on a
+        // EURUSD close). Such deals have been gone at the next try, so the close went through. Keep the deal open:
+        // reconcile marks it closed at the broker if it is gone, or the next cycle closes it again. The event lists
+        // which fields differed, since the cause is not known.
         this.db.updateDeal(d.id, { note: NOTE_CLOSE_UNCONFIRMED });
         this.db.event(
           'warn',

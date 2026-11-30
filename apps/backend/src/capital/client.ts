@@ -175,9 +175,9 @@ const loginPacer = new RequestPacer(LOGIN_MIN_INTERVAL_MS);
 const LOGIN_HOLD_MS = [2_000, 4_000, 8_000, 16_000, 30_000];
 
 /**
- * Failed logins hold every client of this process: during Capital's 504 outage on 2026-11-28 07:24–07:39 UTC
- * the stream, the data client and nine broker sessions each retried POST /session on their own schedule, and it
- * ended with 429s for the whole login (shared with other apps). While the hold lasts a login fails at once.
+ * Failed logins hold every client of this process. In a Capital outage the stream, the data client and each
+ * broker session would otherwise retry POST /session on their own schedules, and the login, which other apps
+ * share, ends up rate-limited (429) for all of them. While the hold lasts a login fails at once.
  */
 export class LoginHold {
   private until = 0;

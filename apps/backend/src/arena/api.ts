@@ -54,7 +54,7 @@ export function startApi(arena: Arena, port: number, token: string): ReturnType<
   const warmTimer = setInterval(() => {
     if (!arena.ready) return;
     clearInterval(warmTimer);
-    // A named part: it reads every record's equity once (5.2 s after the 2026-11-30 deploy, most of it cold pages).
+    // A named part: it reads every record's equity once, seconds of mostly cold pages after a restart.
     try { arena.cpu.measure('evidence warm', () => evidence.warm()); } catch { /* will compute on demand */ }
   }, 1500);
   warmTimer.unref?.();

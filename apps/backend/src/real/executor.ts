@@ -474,13 +474,20 @@ export class RealExecutor {
     const from = this.lastCandle ? this.lastCandle + MINUTE_MS : completedBefore - 5 * MINUTE_MS;
     if (from >= completedBefore) return;
     try {
-      const bars = await this.client.prices(assignment.epic, RESOLUTION.MINUTE, from, completedBefore - MINUTE_MS, MAX_PRICE_WINDOW);
-      for (const c of bars.filter(b => b.time >= from && b.time < completedBefore)) {
-        this.lastCandle = Math.max(this.lastCandle, c.time);
-        // Feed missed candles only if the stream did not already emit them.
-        if (this.engine.lastAcceptedTick === null) {
-          this.dispatchClosed(this.engine.pushHistory(c));
+      // Capital refuses a MINUTE request spanning more than MAX_PRICE_WINDOW minutes, and the gap since the last
+      // candle passes that every weekend, so the catch-up walks the gap in windows like warmUp does.
+      let cursor = from;
+      while (cursor < completedBefore) {
+        const windowEnd = Math.min(cursor + (MAX_PRICE_WINDOW - 1) * MINUTE_MS, completedBefore - MINUTE_MS);
+        const bars = await this.client.prices(assignment.epic, RESOLUTION.MINUTE, cursor, windowEnd, MAX_PRICE_WINDOW);
+        for (const c of bars.filter(b => b.time >= cursor && b.time <= windowEnd)) {
+          this.lastCandle = Math.max(this.lastCandle, c.time);
+          // Feed missed candles only if the stream did not already emit them.
+          if (this.engine.lastAcceptedTick === null) {
+            this.dispatchClosed(this.engine.pushHistory(c));
+          }
         }
+        cursor = windowEnd + MINUTE_MS;
       }
     } catch (err) {
       this.fail('poll candle', err);
