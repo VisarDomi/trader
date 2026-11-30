@@ -86,8 +86,12 @@ export interface ArenaOptions {
   disk?: DiskWorker | null;
 }
 
-/** Longest a write waits for its pages to be warmed; past it the write reads them itself. */
-const WARM_TIMEOUT_MS = 30_000;
+/**
+ * Longest a write waits for its pages to be warmed; past it the write reads them itself. The hour's equity points
+ * are written inside the minute poll, so their wait must leave the poll time to finish within its minute.
+ */
+const HOUR_WARM_TIMEOUT_MS = 15_000;
+const HOUSEKEEPING_WARM_TIMEOUT_MS = 60_000;
 
 interface Tracked {
   startedAt: number;
@@ -672,9 +676,10 @@ export class Arena {
       }
       // The hour's equity points go to a page per run, most of them evicted since the last hour on a busy PC.
       if (this.disk && Math.floor(Date.now() / HOUR_MS) * HOUR_MS !== this.lastHourWritten)
-        await this.disk.warm(EQUITY_TAIL_SQL, [...this.tracked.keys()].map(id => [id]), WARM_TIMEOUT_MS);
+        await this.disk.warm(EQUITY_TAIL_SQL, [...this.tracked.keys()].map(id => [id]), HOUR_WARM_TIMEOUT_MS);
       this.persistAll(false);
-      await this.housekeeping(now);
+      // Not awaited: its warming reads may take minutes, and the next poll must not wait for them.
+      if (now % HOUR_MS < MINUTE_MS + POLL_OFFSET_MS * 2) void this.housekeeping(now);
       this.lastPollMs = performance.now() - started;
       this.maxPollMs = Math.max(this.maxPollMs, this.lastPollMs);
     } catch (err) {
@@ -856,16 +861,20 @@ export class Arena {
     }
   }
 
+  private housekeepingRunning = false;
+
   private async housekeeping(now: number): Promise<void> {
-    if (now % HOUR_MS < MINUTE_MS + POLL_OFFSET_MS * 2) {
+    if (this.housekeepingRunning) return;
+    this.housekeepingRunning = true;
+    try {
       const before = now - (HISTORY_DAYS + 5) * DAY_MS;
       const thinning = this.db.equityThinningDue(now);
       if (this.disk) {
         // The rows these statements delete are the oldest in their tables: read them off the main thread first.
         const epics = [...this.engines.keys()].map(epic => [epic, before]);
-        await this.disk.warm(CANDLES_BEFORE_SQL('candles'), epics, WARM_TIMEOUT_MS);
-        await this.disk.warm(CANDLES_BEFORE_SQL('stream_candles'), epics, WARM_TIMEOUT_MS);
-        if (thinning) await this.disk.warm(thinning.warmSql, [thinning.params], WARM_TIMEOUT_MS);
+        await this.disk.warm(CANDLES_BEFORE_SQL('candles'), epics, HOUSEKEEPING_WARM_TIMEOUT_MS);
+        await this.disk.warm(CANDLES_BEFORE_SQL('stream_candles'), epics, HOUSEKEEPING_WARM_TIMEOUT_MS);
+        if (thinning) await this.disk.warm(thinning.warmSql, [thinning.warmParams], HOUSEKEEPING_WARM_TIMEOUT_MS);
       }
       // Measured as wall time: these statements wait on disk reads, not CPU.
       this.cpu.measure('housekeeping', () => {
@@ -875,6 +884,10 @@ export class Arena {
       });
       // Stored picks survive a restart; a month that began while the machine was off is picked at the next hour.
       if (this.liveMode && this.ready) this.cpu.measure('portfolio', () => this.portfolios.repick(now));
+    } catch (err) {
+      this.db.event('error', 'arena', `housekeeping failed: ${err instanceof Error ? err.message : err}`);
+    } finally {
+      this.housekeepingRunning = false;
     }
   }
 

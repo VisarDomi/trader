@@ -844,15 +844,23 @@ export class ArenaDB {
   }
 
   /**
-   * The next thinning pass, if one is due: `warmSql` with `params` reads exactly the rows it deletes, so a disk
-   * worker can bring those month-old pages into the cache before the main thread deletes them.
+   * The next thinning pass, if one is due, and a read for a disk worker to bring its pages into the cache before the
+   * main thread deletes. Deleting also rebalances the neighbouring pages, so the read covers each run's points from
+   * a month before the pass on. Measured on a copy with its pages evicted (2026-11-30, 105,823 points of 4,601 runs):
+   * the delete took 5.2 s cold, 1.8 s after reading only the deleted rows, 1.0 s after ±2 days and 0.4 s after
+   * this read (12.6 s on the worker), the same as with every page cached.
    */
-  equityThinningDue(now: number): { cutoff: number; params: number[]; warmSql: string } | null {
+  equityThinningDue(now: number): { cutoff: number; params: number[]; warmSql: string; warmParams: number[] } | null {
     const cutoff = now - 30 * 86_400_000;
     // Without a mark the pass starts a week back: older hours were thinned by the full pass that preceded the mark.
     const from = this.getSetting<number>(EQUITY_THINNED_KEY, cutoff - 7 * 86_400_000);
     if (cutoff - from < 86_400_000) return null;
-    return { cutoff, params: [from, cutoff, cutoff, from], warmSql: `SELECT run_id, t, equity FROM equity WHERE ${EQUITY_THINNED_ROWS}` };
+    return {
+      cutoff,
+      params: [from, cutoff, cutoff, from],
+      warmSql: `SELECT count(equity) n FROM equity WHERE t >= ? AND run_id IN (SELECT id FROM runs WHERE kind = 'demo' AND started_at < ? AND (ended_at IS NULL OR ended_at >= ?))`,
+      warmParams: [from - 31 * 86_400_000, cutoff, from],
+    };
   }
 
   /** Keep the latest backtest at its stable id; archive superseded source/engine versions with their full history. */
