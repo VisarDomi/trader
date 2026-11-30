@@ -5,6 +5,24 @@ Newest entry first. Written by the coding agent on each babysitter visit; the ru
 
 
 
+## 2026-11-30 (Mon, follow-up) — the real service's candle poll failed every minute since the weekend
+
+- Checked the real-money service, which the earlier checks had not read (`real.db` events, Hetzner). Since the
+  weekend its US100 minute poll failed every minute with `400 error.invalid.max.daterange` (480 on 11-29, 697 on 11-30
+  by 11:36 UTC; older events already rotated out of the 2,000 kept). It asked for every minute since its last candle
+  (Friday 21:00 UTC) in one request, and Capital refuses spans over 1000 minutes. The run kept trading from the
+  stream's bars and was flat (no deals); what broke is the catch-up that refills minutes a dropped stream missed.
+  It also showed the stream's minute-by-minute silent reconnects on Saturday evening, which f019785 addresses.
+- Fixed (47473a7): the poll walks the gap in 1000-minute windows like warmUp and the arena's backfill; a test
+  reproduces Capital's refusal on the old code. Deployed trader-real 47473a7 at 11:40 UTC while flat, together with
+  the shared client changes from f019785 (`LoginHold`, stream session reuse) and the dealing-rules guard: healthy,
+  Real USD lock and assignment unchanged, 1,282 bars warmed, no error in the first four polls. The restart itself
+  cleared the gap, so the weekend proof is the first Monday after a full weekend under 47473a7.
+- Arena: no stall of 5 s or more and no disk-worker failure since the 08:31 UTC deploy; one BTCUSD candle poll
+  timeout at 09:39 UTC. `eventLoopMaxMs` 6.6 s is from startup, before the stall monitor starts.
+- Next: the daily thinning at about 13:00 UTC under 1 s on the main thread; no `poll candle` error in `real.db`
+  on Saturday or Monday 2026-12-07.
+
 ## 2026-11-30 (Mon, scheduled repo check) — disk waits leave the main thread; the stream stops logging in every minute
 
 - Checked services, unit logs, arena events, `bun run review`, `bun run twins`, the forecaster, the nightly lab
