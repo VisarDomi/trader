@@ -353,6 +353,10 @@ export class ArenaDB {
     // Covers exact account/deal attribution and deal-id recovery. Without it the
     // unallocated-cashflow check scans every deal for every cashflow row.
     this.db.exec(`CREATE INDEX IF NOT EXISTS deals_by_identity ON broker_deals(deal_id,account_id)`);
+    // A demo deal's paper twin is the trade of its run that entered at its fill time (twins, inspection). By run alone
+    // the join read every trade of the run for each deal: /api/twins took 3.1 s of the main thread (2026-11-30), 0.1 s
+    // with this index (about 110 MB; built once in about 3 s).
+    this.db.exec(`CREATE INDEX IF NOT EXISTS trades_by_entry ON trades(run_id, entry_time)`);
     const runColumns = this.db
       .query<{ name: string }, []>(`PRAGMA table_info(runs)`)
       .all()
