@@ -1,15 +1,18 @@
 /**
  * One worker thread per SQLite database that does the disk work the arena's main thread must not wait on
- * (disk.worker.ts): WAL checkpoints, fsyncs of the WAL, and reads that warm the pages a main-thread write is about
- * to touch.
+ * (disk.worker.ts): WAL checkpoints, fsyncs of the WAL, reads that warm the pages a main-thread write is about
+ * to touch, and, for the tick spool, its writes.
  *
  * Why: the arena is single-threaded, and on this PC other workloads (video encoding, model serving) keep the
  * disk and the page cache busy. An fsync then waits for the filesystem journal to commit their data too, and a
  * month-old page needs a disk read. Before this worker the stall probe found the main thread in fsync for up to
  * 29 s (checkpoints of arena.db, the tick spool's commits) and in pread64 for up to 19 s (equity thinning).
  *
- * The main connection keeps the only writer, so nothing here takes SQLite's write lock: a PASSIVE checkpoint
- * copies committed pages without it, and warming is a read.
+ * For arena.db the main connection keeps the only writer, so nothing here takes SQLite's write lock: a PASSIVE
+ * checkpoint copies committed pages without it, and warming is a read. The tick spool hands every write to its
+ * worker (`write`), because a commit's pwrite into the WAL can itself wait on the disk: a WAL frame is a page plus a
+ * 24-byte header, so it covers disk blocks only partly, and ext4 reads a block that has left the page cache before
+ * writing part of it (`__wait_on_buffer`, 6.7 and 6.5 s of I/O wait on 2026-11-30 and 2026-12-01).
  */
 import { existsSync } from 'node:fs';
 
@@ -17,12 +20,19 @@ export type DiskRequest =
   | { type: 'open'; id: number; path: string }
   | { type: 'checkpoint'; id: number }
   | { type: 'sync'; id: number }
-  | { type: 'warm'; id: number; sql: string; params: unknown[][] };
+  | { type: 'warm'; id: number; sql: string; params: unknown[][] }
+  | { type: 'write'; id: number; writes: DiskWrite[] };
+
+/** One statement and the parameter sets it runs with; a `write` runs all of them in one transaction. */
+export interface DiskWrite {
+  sql: string;
+  rows: unknown[][];
+}
 
 type DiskCall = { [K in DiskRequest['type']]: Omit<Extract<DiskRequest, { type: K }>, 'id'> }[DiskRequest['type']];
 
 export interface DiskReply {
-  type: 'opened' | 'checkpointed' | 'synced' | 'warmed' | 'failed';
+  type: 'opened' | 'checkpointed' | 'synced' | 'warmed' | 'written' | 'failed';
   id: number;
   ms: number;
   /** Checkpoint: frames in the WAL, and how many of them are now in the database file. */
@@ -138,6 +148,14 @@ export class DiskWorker {
   /** fsync of the WAL: everything committed before the call is on disk when it resolves `synced`. */
   sync(): Promise<DiskReply> {
     return this.call({ type: 'sync' });
+  }
+
+  /**
+   * Runs `writes` in one transaction on the worker's connection, which commits without fsync (synchronous=NORMAL);
+   * a later `sync` makes it durable. Requests run in the order they are sent.
+   */
+  write(writes: DiskWrite[]): Promise<DiskReply> {
+    return this.call({ type: 'write', writes });
   }
 
   checkpoint(): Promise<DiskReply> {

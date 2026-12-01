@@ -82,7 +82,7 @@ const api = startApi(arena, port, token);
 console.log(`arena api on http://127.0.0.1:${api.port} (db ${dbPath})`);
 
 let stopping = false;
-function shutdown(signal: string): void {
+async function shutdown(signal: string): Promise<void> {
   if (stopping) return;
   stopping = true;
   console.log(`${signal}: saving state`);
@@ -90,6 +90,8 @@ function shutdown(signal: string): void {
   arena.stop();
   // arena.db commits without fsync (synchronous=NORMAL): checkpointing syncs them before the process ends.
   db.checkpoint();
+  // The tick spool's last writes are on its disk worker; close() then fsyncs them on this thread.
+  await tickJournal.drain(10_000);
   tickJournal.close();
   ticksDisk?.stop();
   arenaDisk?.stop();
@@ -98,8 +100,8 @@ function shutdown(signal: string): void {
   api.stop();
   process.exit(0);
 }
-process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('SIGINT', () => void shutdown('SIGINT'));
 
 await arena.start();
 console.log(`arena live: ${arena.tracked.size} demo runs`);

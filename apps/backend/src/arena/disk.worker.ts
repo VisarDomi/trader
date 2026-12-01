@@ -1,6 +1,7 @@
 /**
  * Does the arena's slow disk work beside its main thread (disk.ts): WAL checkpoints, fsyncs of the tick spool's
- * WAL, and reads that bring cold pages into the page cache before the main thread writes them. An fsync or a
+ * WAL, the tick spool's writes, and reads that bring cold pages into the page cache before the main thread writes
+ * them. An fsync or a
  * cold read waits on the disk for as long as other workloads on the PC keep it busy (17 s seen on 2026-11-29);
  * here that wait holds up no quote, request or timer.
  */
@@ -20,7 +21,8 @@ self.onmessage = (e: MessageEvent<DiskRequest>) => {
     if (m.type === 'open') {
       path = m.path;
       db = new Database(path, { readwrite: true, create: false });
-      db.exec('PRAGMA busy_timeout = 5000');
+      // Commits here leave the fsync to `sync`, like the main connections that hand their syncs to this worker.
+      db.exec('PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL');
       reply({ type: 'opened', id: m.id });
     } else if (m.type === 'checkpoint') {
       const r = db!.query<{ busy: number; log: number; checkpointed: number }, []>('PRAGMA wal_checkpoint(PASSIVE)').get();
@@ -39,6 +41,15 @@ self.onmessage = (e: MessageEvent<DiskRequest>) => {
       let rows = 0;
       for (const p of m.params) rows += st.all(...(p as never[])).length;
       reply({ type: 'warmed', id: m.id, rows });
+    } else if (m.type === 'write') {
+      const conn = db!;
+      conn.transaction(() => {
+        for (const w of m.writes) {
+          const st = conn.query(w.sql);
+          for (const p of w.rows) st.run(...(p as never[]));
+        }
+      })();
+      reply({ type: 'written', id: m.id });
     }
   } catch (err) {
     reply({ type: 'failed', id: m.id, error: err instanceof Error ? err.message : String(err) });
