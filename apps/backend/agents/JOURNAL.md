@@ -5,6 +5,45 @@ Newest entry first. Written by the coding agent on each babysitter visit; the ru
 
 
 
+## 2026-12-01 (Tue, scheduled repo check) — tick-spool writes leave the main thread; the PC froze at 18:07 UTC
+
+- Checked services, unit logs, arena events and `/api/status`, the tick archive, last night's lab (ran 03:37–04:25 CET,
+  grid built), the forecaster (155 requests, 0 failures), the watchdog (no alerts) and the real service (`real.db`
+  events, Hetzner) for 2026-11-30 08:31 UTC → 12-01 08:14 UTC. No agent added, retired or tuned.
+- 7fd4dd9 (a refactor committed straight to main) was deployed to the arena and trader-real at 16:31 UTC; nothing
+  in its window points at it.
+- The PC froze at about 18:07 UTC: from 18:05 the kernel was under memory pressure (podman's video-vault-demo
+  stopping and restarting its container, journald and resolved flushing caches), the journal ends at 18:19 and
+  nothing was logged at shutdown; it booted again at 18:27. Not trader's: the arena was within its slice. Loss:
+  arena trading and candles 18:07–18:32 (26 candles backfilled per market), quotes 18:07–18:32. The spool kept
+  every tick up to the freeze, and the archive took them all after the boot (21,792 at 18:30). Tick-archive
+  timeouts at 18:28–18:32 were the arena starting up.
+- Event-loop stalls of 5 s or more: five.
+  - Tick spool (2): 8.6 s at 13:54 UTC and 11.5 s at 05:51 UTC, the main thread in `pwrite64(ticks.db-wal)` waiting
+    in `__wait_on_buffer` (6.7 and 6.5 s of cgroup I/O wait), in a commit and in the minute's prune. A WAL frame is
+    a page plus 24 bytes, so a commit writes disk blocks only partly, and ext4 reads a block that has left the
+    page cache before writing part of it. Fixed (8fad8c4): every spool write runs on its disk worker, one
+    transaction at a time and in order; a failed one goes back to the head of the queue so the export never skips
+    a tick. Deployed 08:14 UTC: 78 worker writes and 77 fsyncs in the first 20 s, no failure, durable = high water.
+  - Startup evidence pass (2): 6.3 s after the 16:31 deploy, 22.5 s after the boot, cold `pread64` of equity. The
+    disk worker now reads those 630k equity rows first (30d355e). The 08:14 deploy had no stall.
+  - Hourly persist (1): 8.5 s at 15:00 UTC ("persist+metrics 7.6 s"), WAL writes of `arena.db` waiting on
+    page writeback and cold reads, samples spread over the hour's statements. Once in 23 hours; left to the stall
+    monitor.
+- Startup after the boot blocked the main thread 119 s (`eventLoopMaxMs`), startup took 3.5 min with nothing saying
+  where. Monitor added (30d355e): "arena started" lists each step's time. 08:14 deploy: process 1.3 s, agents
+  0.1 s, markets 3.7 s, runs 1.7 s, backfill 0.3 s, daily bars 0.1 s, warm-up 12.1 s.
+- Real service: healthy, flat, no candle-poll error since the 11:40 deploy. At Capital's 22:00 UTC maintenance its
+  US100 socket was dropped five times in a row (subscription confirmed, no quote, closed after 60 s), each logged
+  as a warn and an info: the silent-socket count started on the first message, not the first quote. Fixed
+  (217c5ad) and deployed to trader-real at 08:16 UTC while flat; healthy, Real USD lock and assignment unchanged.
+- Checked and expected: the archive downloads every 15 minutes or 50,000 ticks by design (compression), so nine of
+  ten runs download nothing; `execution.maxDelayMs` of 50 h is an order waiting for a closed market; 404s on stock
+  candle polls while their markets are closed; the daily thinning's warm-up took 25.2 s on the worker at 13:00 UTC
+  with no stall on the main thread (last check's open question).
+- Next: no `ticks.db` statement in any stall report; the next reboot's "arena started" step times; whether the
+  hourly persist stall recurs; one info and one warn at the real service's 22:00 UTC maintenance.
+
 ## 2026-11-30 (Mon, follow-up) — the real service's candle poll failed every minute since the weekend
 
 - Checked the real-money service, which the earlier checks had not read (`real.db` events, Hetzner). Since the
