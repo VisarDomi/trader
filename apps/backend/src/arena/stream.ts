@@ -40,10 +40,13 @@ export class QuoteStream {
   private lastMessageAt = 0;
   private correlation = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Sockets in a row that closed before their first message, and when the first of them opened. */
+  /**
+   * Sockets in a row that closed before their first quote, and when the first of them opened. In Capital's
+   * maintenance a socket gets its subscription confirmed or nothing at all, then no quote, and is dropped after 60 s.
+   */
   private silentCloses = 0;
   private silentSince = 0;
-  private gotMessage = false;
+  private gotQuote = false;
   readonly lastQuote = new Map<string, LiveQuote>();
   connectedSince = 0;
   reconnects = 0;
@@ -88,7 +91,7 @@ export class QuoteStream {
     this.ws = ws;
     ws.onopen = () => {
       this.attempt = 0;
-      this.gotMessage = false;
+      this.gotQuote = false;
       this.connectedSince = Date.now();
       this.lastMessageAt = Date.now();
       this.journal?.connected(this.epics, this.connectedSince);
@@ -105,7 +108,6 @@ export class QuoteStream {
       if (this.ws !== ws || this.stopped) return;
       const receivedAt = Date.now();
       this.lastMessageAt = receivedAt;
-      if (!this.gotMessage) this.firstMessage(receivedAt);
       const raw = typeof event.data === 'string' ? event.data : String(event.data);
       recordStream(Buffer.byteLength(raw));
       let msg: { destination?: string; status?: string; payload?: Record<string, unknown> };
@@ -119,6 +121,7 @@ export class QuoteStream {
         if (!this.epics.includes(p.epic) || !Number.isFinite(p.bid) || !Number.isFinite(p.ofr) || p.bid <= 0 || p.ofr < p.bid) { this.journal?.invalid();return; }
         const timestampFallback = !Number.isSafeInteger(p.timestamp) || p.timestamp! <= 0;
         const time = timestampFallback ? receivedAt : p.timestamp!;
+        if (!this.gotQuote) this.firstQuote(receivedAt);
         const q: LiveQuote = {epic:p.epic,bid:p.bid,ask:p.ofr,time,receivedAt,source:TICK_SOURCE.LIVE};
         // Record before trading filters: late quotes, duplicates and equal timestamps are evidence too.
         if(this.journal) {q.sequence=this.journal.record({...q,timestampFallback});q.journalId=this.journal.journalId;}
@@ -133,11 +136,11 @@ export class QuoteStream {
       this.journal?.disconnected(`socket closed (${event.code})`);
       if (this.ws === ws) this.ws = null;
       if (!this.stopped) {
-        if (this.gotMessage) this.log('warn', `stream closed (code ${event.code}); reconnecting`);
+        if (this.gotQuote) this.log('warn', `stream closed (code ${event.code}); reconnecting`);
         else {
           if (this.silentCloses++ === 0) {
             this.silentSince = this.connectedSince;
-            this.log('warn', `stream closed (code ${event.code}) before its first message; reconnecting, and counting further silent sockets`);
+            this.log('warn', `stream closed (code ${event.code}) before its first quote; reconnecting, and counting further silent sockets`);
           }
         }
         this.scheduleReconnect();
@@ -148,10 +151,10 @@ export class QuoteStream {
     };
   }
 
-  private firstMessage(now: number): void {
-    this.gotMessage = true;
+  private firstQuote(now: number): void {
+    this.gotQuote = true;
     if (this.silentCloses > 0) {
-      this.log('info', `stream receiving again, subscribed to ${this.epics.length} instruments, after ${this.silentCloses} sockets closed without a message over ${Math.round((now - this.silentSince) / 60_000)} min`);
+      this.log('info', `stream receiving again, subscribed to ${this.epics.length} instruments, after ${this.silentCloses} sockets closed without a quote over ${Math.round((now - this.silentSince) / 60_000)} min`);
     }
     this.silentCloses = 0;
   }
