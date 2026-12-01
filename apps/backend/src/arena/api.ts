@@ -16,7 +16,7 @@ import { runKey,PRIMARY_BACKTEST_WINDOW_ID } from '../engine/run-id.ts';
 import type { Candle } from '../engine/series.ts';
 import type { Arena } from './arena.ts';
 import type { AgentRow, RunKind, RunRow } from './db.ts';
-import { RUN_KIND } from './db.ts';
+import { EQUITY_WARM_SQL, RUN_KIND } from './db.ts';
 import { TICK_API, TICK_EXPORT_LIMIT } from '../engine/ticks.ts';
 import {ENGINE_VERSION} from '../engine/version.ts';
 import { graveyard } from './graveyard.ts';
@@ -35,6 +35,8 @@ interface Route {
 }
 
 const METHOD_GET = 'GET';
+/** Warming is an optimisation: after this the evidence pass runs whatever is still cold. */
+const EVIDENCE_WARM_TIMEOUT_MS = 180_000;
 const METHOD_POST = 'POST';
 
 export function startApi(arena: Arena, port: number, token: string): ReturnType<typeof Bun.serve> {
@@ -54,8 +56,13 @@ export function startApi(arena: Arena, port: number, token: string): ReturnType<
   const warmTimer = setInterval(() => {
     if (!arena.ready) return;
     clearInterval(warmTimer);
-    // A named part: it reads every record's equity once, seconds of mostly cold pages after a restart.
-    try { arena.cpu.measure('evidence warm', () => evidence.warm()); } catch { /* will compute on demand */ }
+    void (async () => {
+      // It reads every live record's and backtest's equity once, mostly cold pages after a restart (22.5 s of the
+      // main thread after a reboot): the disk worker reads them into the page cache first.
+      await arena.disk?.warm(EQUITY_WARM_SQL, db.evidenceRunIds().map(id => [id]), EVIDENCE_WARM_TIMEOUT_MS);
+      // A named part, so a stall it still causes says so.
+      try { arena.cpu.measure('evidence warm', () => evidence.warm()); } catch { /* will compute on demand */ }
+    })();
   }, 1500);
   warmTimer.unref?.();
   add(METHOD_GET,'/api/evidence',()=>json(evidence.overview()));

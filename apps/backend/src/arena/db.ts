@@ -333,6 +333,8 @@ const EQUITY_THINNED_ROWS = `t >= ? AND t < ? AND (t % 86400000) != 0
   AND run_id IN (SELECT id FROM runs WHERE kind = 'demo' AND started_at < ? AND (ended_at IS NULL OR ended_at >= ?))`;
 /** Reads the page an hourly equity point for this run is written to (parameter: run id). */
 export const EQUITY_TAIL_SQL = `SELECT t FROM equity WHERE run_id = ? ORDER BY t DESC LIMIT 1`;
+/** Reads one run's whole equity series, for the disk worker to warm before the evidence pass reads it. */
+export const EQUITY_WARM_SQL = `SELECT count(equity) n FROM equity WHERE run_id = ?`;
 /** Reads the oldest candles, the ones the hourly prune deletes (parameters: epic, before). */
 export const CANDLES_BEFORE_SQL = (table: 'candles' | 'stream_candles') => `SELECT count(*) FROM ${table} WHERE epic = ? AND t < ?`;
 
@@ -521,6 +523,14 @@ export class ArenaDB {
         `SELECT ${RUN_LIST_COLUMNS} FROM runs WHERE kind=? AND (retired=0 OR ?) ${standardOnly ? "AND instr(id,':delay=')=0" : ''} ORDER BY id`,
       )
       .all(kind, includeRetired ? 1 : 0);
+  }
+
+  /** The runs whose equity the evidence pass reads: live standard demo records and current backtests. */
+  evidenceRunIds(): string[] {
+    return this.db
+      .query<{ id: string }, []>(`SELECT id FROM runs WHERE kind IN ('demo','backtest') AND retired=0 AND instr(id,':delay=')=0`)
+      .all()
+      .map(r => r.id);
   }
 
   countShadowRuns(kind: RunKind): number {

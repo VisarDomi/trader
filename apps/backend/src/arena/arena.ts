@@ -171,6 +171,16 @@ export class Arena {
 
   async start(): Promise<void> {
     const now = Date.now();
+    // Each startup step's wall time, for the "arena started" event: after a reboot the main thread was blocked
+    // 119 s in startup on 2026-11-30 with nothing saying where.
+    const steps: string[] = [];
+    let mark = performance.now();
+    steps.push(`process ${(mark / 1000).toFixed(1)} s`);
+    const step = (name: string) => {
+      const t = performance.now();
+      steps.push(`${name} ${((t - mark) / 1000).toFixed(1)} s`);
+      mark = t;
+    };
     const { agents, errors } = await loadAgents(this.agentsDir);
     this.agents = agents;
     this.loadErrors = errors;
@@ -178,6 +188,7 @@ export class Arena {
     for (const a of agents) this.db.upsertAgent(a, now);
     this.db.deactivateMissingAgents(agents.map(a => a.id));
     this.roster = loadRoster(this.agentsDir);
+    step('agents');
 
     const epics = [...new Set(agents.flatMap(a => a.def.instruments))];
     for (const epic of epics) {
@@ -186,12 +197,17 @@ export class Arena {
       this.venues.set(epic, new VirtualVenue(instrument));
     }
     await this.refreshMarkets();
+    step('markets');
 
     const fresh = this.createRuns(now);
+    step('runs');
     await this.backfill(epics);
+    step('backfill');
     const since = Date.now() - HISTORY_DAYS * DAY_MS;
     this.seedDaily(epics, since);
+    step('daily bars');
     this.warmUp(epics, fresh, since);
+    step('warm-up');
     if(this.tickJournal)for(const {run} of this.tracked.values()) {
       const tick=run.snapshot().lastTick;
       if(tick?.journalId===this.tickJournal.journalId && tick.sequence!==undefined)this.tickJournal.reserveAfter(tick.sequence);
@@ -209,7 +225,7 @@ export class Arena {
     this.db.event(
       'info',
       'arena',
-      `arena started: ${agents.length} agents, ${this.tracked.size} demo runs on ${epics.length} instruments (${fresh.size} new)`,
+      `arena started: ${agents.length} agents, ${this.tracked.size} demo runs on ${epics.length} instruments (${fresh.size} new); ${steps.join(', ')}`,
     );
 
     this.ready = true;
