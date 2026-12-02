@@ -5,6 +5,55 @@ Newest entry first. Written by the coding agent on each babysitter visit; the ru
 
 
 
+## 2026-12-02 (Wed, scheduled repo check) — Capital's own closes get their price; restarts stop emptying the tick record
+
+- Checked services, unit logs, arena events, `/api/status`, `bun run review`, `bun run twins`, the tick archive, last
+  night's lab (03:34–04:27 CET, grid built), the forecaster (261 requests, 0 failures), the watchdog (0 alerts),
+  the dashboard and the real service (`real.db` events, Hetzner) for 2026-12-01 08:14 → 12-02 08:00 UTC. No agent
+  added, retired or tuned.
+- Arena: no event-loop stall of 5 s or more in 23.8 h (last check's 8fad8c4 and 30d355e), so no `ticks.db`
+  statement in any report; the hourly persist stall did not recur (persist at most 4.1 s, persist+metrics 3.3 s).
+  `eventLoopMaxMs` 12.2 s was the startup warm-up. Tick archive: 1,427 runs, none failed; 0 ticks dropped.
+- Real service: its 22:00 UTC maintenance logged the live socket's close (warn), one silent-socket warn and one
+  info when quotes returned four sockets later, as 217c5ad intended.
+- "closed at the broker" (3 warns): Capital's activity (`GET /history/activity?dealId=`) shows all three were the
+  deal's own order: target, US500 skew-monkey 1:5 at 09:55; target, NATURALGAS monkey-b 1:100 at 12:22; stop,
+  US30 monkey-b 1:100 at 15:14. Paper's exits followed 9 s and 5 s later for two of them (the stream runs 6–12 s
+  behind). The NATURALGAS target was 3.33225 and filled at 3.333, while the stream's best bid all morning was
+  3.332 (12:21:39 Capital time); paper reached it at 13:03, 40 minutes later. So Capital fills on prices its stream
+  never sends. The fill was 0.0007 better than paper's target, inside a 0.005 spread, so not our bug. These deals
+  had no close price either: the Capital trade list showed exit price 0 for each of them. Fixed (59136c3): a deal
+  found gone, by reconcile or by a close answered "not found", is booked with the closing order, level and time
+  from Capital's activity. Its own stop or target is info; any other closer, or none in the activity, is still a
+  warning. The same lookup answers last check's open item ("close … got a confirmation for …; left to reconcile",
+  30 since 11-12): when the activity shows a close request, the deal is booked as our close, with its price.
+  The real service had the same gap for live deals (no price, no profit; it has had no live deal yet): fixed in
+  5f7d3c7 through the same helper.
+- Restarts emptied the tick record: the stream connected only after the warm-up, so each restart lost 20–50 s of
+  quotes (30 gaps from 11-21 to 12-02 in `tick_capture_sessions`, and 21–25 min at the two reboots). The 08:11 deploy
+  lost 45.5 s, 25.8 s of it warm-up. Fixed (acd8380): the stream starts once runs are restored. Tick numbers move above
+  every restored run's last tick before the first quote; the warm-up replays the journal up to the stream's start;
+  startup quotes reach the runs once the arena is ready (skipping minutes taken from candles). Gaps at the next two
+  deploys: 8.3 s and 6.7 s (63 and 76 startup quotes replayed, 0 lost ticks, no stall). What remains is the old
+  process's exit and the agent, market-rule and run loads.
+- `maxPollMs` 51 s: one minute poll took 51 s and nothing said where. A poll still running when the next minute
+  starts makes that minute's poll wait a whole minute. Monitor added (c3a0b2c): a poll of 30 s or more is a warning
+  listing market rules, candles (the three slowest markets), the hour's equity warm-up, persist, and the process's
+  Capital requests and pace waits meanwhile.
+- Twins (current engine, 14 days): 1,431 pairs, 79% agree, mean gap +0.04 bp; last day 112 pairs, 88%, +0.38 bp. The
+  CHECK line (2 runs with the demo behind paper by ≥2 standard errors, against 2 ahead) is chance. Its worst run,
+  timesfm-drift/h4 US30 1:50 (−1.01 bp ± 0.33), is the retired r1 record (deals 11-16 to 11-23). Its r2 run has 2
+  pairs at −0.33 bp. The old record leaves the 14-day window by 12-07.
+- Checked and expected: 2 opens Capital refused without a reason both went through on the 1 s resend (3.2 s and
+  2.0 s later); 404s on stock candle polls while their markets are closed; 93 live runs without a demo slot (slots
+  are assigned by hand). After the first deploy, a 5.8 s startup stall (evidence warm 3.9 s, candidates 1.8 s,
+  mostly CPU in the equity read); the next two deploys had none.
+- Deploys: arena c3a0b2c 08:11, acd8380 08:17, 5f7d3c7 08:21 UTC; trader-real 5f7d3c7 08:22 UTC while flat (healthy,
+  Real USD lock and assignment unchanged).
+- Next: the first "closed at the broker by Capital's stop/target" info event and a close price on an "already closed
+  at broker (…)" deal (no deal had closed that way by 08:23); any slow-poll warning and the part it names; the next
+  reboot's tick gap and step times; no `poll candle` error in `real.db` on Saturday or Monday 2026-12-07.
+
 ## 2026-12-01 (Tue, scheduled repo check) — tick-spool writes leave the main thread; the PC froze at 18:07 UTC
 
 - Checked services, unit logs, arena events and `/api/status`, the tick archive, last night's lab (ran 03:37–04:25 CET,
