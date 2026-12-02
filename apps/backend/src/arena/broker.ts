@@ -1323,11 +1323,15 @@ export class BrokerMirror {
     } catch (err) {
       if (err instanceof CapitalApiError && err.status === 404) {
         // Gone before this request reached Capital: its own stop or target closed it, unless an earlier close may have.
+        // Capital's activity names which order it was, and its level and time.
+        const c = await this.brokerClose(current);
+        const by = c ? ` (${closeSourceLabel(c.source)})` : '';
         this.db.updateDeal(d.id, {
           status: DEAL_STATUS.CLOSED,
-          close_time: Date.now(),
+          close_time: c?.time ?? Date.now(),
+          ...(c?.level == null ? {} : { close_price: c.level }),
           paper_close_price: paperPrice ?? null,
-          note: current.note === NOTE_CLOSE_UNCONFIRMED ? `${note}; not found after an unconfirmed close` : `${note}; already closed at broker`,
+          note: current.note === NOTE_CLOSE_UNCONFIRMED ? `${note}; not found after an unconfirmed close${by}` : `${note}; already closed at broker${by}`,
         });
         return;
       }
@@ -1483,12 +1487,26 @@ export class BrokerMirror {
     }
     for (const d of tracked) {
       if (d.deal_id && !open.has(d.deal_id) && Date.now() - d.open_time > 30_000) {
+        // Mostly Capital's own stop or target: it fills before the stream, 6–12 s behind on weekdays, shows paper the
+        // price, and sometimes at a price the stream never sends (NATURALGAS 2026-12-01: target 3.33225 filled at
+        // 3.333 while the stream's best bid was 3.332). Anything else (a close-out, a hand close) is a warning.
+        const c = await this.brokerClose(d);
+        const ours = c?.source === CLOSE_SOURCE.USER && d.note === NOTE_CLOSE_UNCONFIRMED;
         this.db.updateDeal(d.id, {
           status: DEAL_STATUS.CLOSED,
-          close_time: Date.now(),
-          note: 'closed at broker (stop/TP or manual)',
+          close_time: c?.time ?? Date.now(),
+          ...(c?.level == null ? {} : { close_price: c.level }),
+          note: ours ? `${NOTE_CLOSE_UNCONFIRMED}; it went through` : `closed at broker (${c ? closeSourceLabel(c.source) : 'not in Capital\'s activity'})`,
         });
-        this.db.event('warn', 'broker', `deal ${d.deal_id} (${d.epic}, ${d.run_id}) on ${a.name} was closed at the broker`);
+        const at = c?.level == null ? '' : ` @ ${c.level}`;
+        if (ours)
+          this.db.event('info', 'broker', `close of deal ${d.deal_id} (${d.epic}, ${d.run_id}) on ${a.name} went through${at}`);
+        else
+          this.db.event(
+            c && PROTECTIVE_SOURCES.has(c.source) ? 'info' : 'warn',
+            'broker',
+            `deal ${d.deal_id} (${d.epic}, ${d.run_id}) on ${a.name} was closed at the broker by ${c ? closeSourceLabel(c.source) : 'an order missing from Capital\'s activity'}${at}`,
+          );
       }
     }
     for (const p of positions) {
@@ -1634,6 +1652,25 @@ export class BrokerMirror {
     throw new Error(`no confirmation for ${dealReference}`);
   }
 
+  /** Which order closed a deal that is gone at Capital, from Capital's activity on the session's account; null if unknown. */
+  private async brokerClose(d: DealRow): Promise<BrokerClose | null> {
+    if (!d.deal_id) return null;
+    const to = Date.now();
+    const params = new URLSearchParams({
+      from: isoSeconds(Math.max(d.open_time - 60_000, to - ACTIVITY_SPAN_MS)),
+      to: isoSeconds(to),
+      detailed: 'true',
+      dealId: d.deal_id,
+    });
+    try {
+      const r = await this.client.get<{ activities?: unknown }>(`/api/v1/history/activity?${params}`);
+      return brokerCloseActivity(r?.activities, d.side as Side);
+    } catch (err) {
+      this.db.event('warn', 'broker', `activity of deal ${d.deal_id} (${d.epic}) could not be read: ${errorText(err)}`);
+      return null;
+    }
+  }
+
   private fail(what: string, err: unknown): void {
     this.lastError = `${what}: ${errorText(err)}`;
     this.db.event('error', 'broker', this.lastError);
@@ -1711,4 +1748,50 @@ function errorText(err: unknown): string {
 
 function brokerTime(value?: string): number {
   return Date.parse(value ? (/Z$|[+-]\d\d:\d\d$/.test(value) ? value : value + 'Z') : '');
+}
+
+function isoSeconds(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 19);
+}
+
+/** GET /history/activity refuses a window over one day ("error.invalid.daterange"); one day is accepted. */
+const ACTIVITY_SPAN_MS = 24 * HOUR_MS;
+
+/** Capital's activity `source`: the order that made the change. */
+export const CLOSE_SOURCE = { STOP: 'SL', TARGET: 'TP', USER: 'USER', CLOSE_OUT: 'CLOSE_OUT', SYSTEM: 'SYSTEM', DEALER: 'DEALER' } as const;
+/** The deal's own protection: a close by one of these is the order the arena placed with the deal. */
+const PROTECTIVE_SOURCES = new Set<string>([CLOSE_SOURCE.STOP, CLOSE_SOURCE.TARGET]);
+
+export function closeSourceLabel(source: string): string {
+  switch (source) {
+    case CLOSE_SOURCE.STOP: return "Capital's stop";
+    case CLOSE_SOURCE.TARGET: return "Capital's target";
+    case CLOSE_SOURCE.CLOSE_OUT: return "Capital's margin close-out";
+    case CLOSE_SOURCE.USER: return 'a close request on the login';
+    default: return `Capital (${source})`;
+  }
+}
+
+export interface BrokerClose {
+  source: string;
+  level: number | null;
+  time: number;
+}
+
+/**
+ * The close among a deal's activities: the latest accepted POSITION change in the closing direction. The opening
+ * activity has the deal's own direction (seen on Arena 08 for NATURALGAS, 2026-12-01: USER BUY then TP SELL).
+ */
+export function brokerCloseActivity(activities: unknown, side: Side): BrokerClose | null {
+  if (!Array.isArray(activities)) return null;
+  const closing = closingDirection(side);
+  let found: BrokerClose | null = null;
+  for (const a of activities as { type?: string; status?: string; source?: string; dateUTC?: string; details?: { direction?: string; level?: unknown } }[]) {
+    if (a?.type !== 'POSITION' || a.status !== 'ACCEPTED' || a.details?.direction !== closing) continue;
+    const time = brokerTime(a.dateUTC);
+    if (!Number.isFinite(time) || (found && found.time >= time)) continue;
+    const level = typeof a.details.level === 'number' && Number.isFinite(a.details.level) ? a.details.level : null;
+    found = { source: a.source ?? 'unknown', level, time };
+  }
+  return found;
 }

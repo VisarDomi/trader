@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { BrokerMirror, BROKER_SETTINGS, NOTE_CLOSE_UNCONFIRMED, confirmationMismatch, type MirrorCandidate } from './broker.ts';
+import { BrokerMirror, BROKER_SETTINGS, CLOSE_SOURCE, NOTE_CLOSE_UNCONFIRMED, brokerCloseActivity, confirmationMismatch, type MirrorCandidate } from './broker.ts';
 import { ArenaDB, DEAL_STATUS } from './db.ts';
 import { CapitalApiError, type CapitalClient } from '../capital/client.ts';
 const RUN = 'demo:fixture:EURUSD:x1:hash';
@@ -547,4 +547,64 @@ test('a mismatched close confirmation is described field by field', () => {
     ),
   ).toBe('size 2000 ≠ 5300, deal ids [d2, d3:FULLY_CLOSED] ≠ d1, level 1.31');
   expect(confirmationMismatch({ dealStatus: 'ACCEPTED', epic: 'GBPUSD', direction: 'SELL', size: 5300, dealId: 'd1' }, deal)).toBe('no field differs');
+});
+
+test('Capital\'s activity names the order that closed a deal: the latest accepted change in the closing direction', () => {
+  // As Capital returned it for Arena 08's NATURALGAS long, 2026-12-01: the open (USER BUY), then its target (TP SELL).
+  const activities = [
+    { dateUTC: '2026-12-01T12:22:54.458', source: 'TP', type: 'POSITION', status: 'ACCEPTED', details: { direction: 'SELL', level: 3.333, profitLevel: 3.33225 } },
+    { dateUTC: '2026-12-01T12:22:54.458', source: 'TP', type: 'WORKING_ORDER', status: 'EXECUTED', details: { direction: 'SELL', level: 3.33225 } },
+    { dateUTC: '2026-12-01T06:00:02.444', source: 'USER', type: 'POSITION', status: 'ACCEPTED', details: { direction: 'BUY', level: 3.287 } },
+  ];
+  expect(brokerCloseActivity(activities, 'long')).toEqual({ source: CLOSE_SOURCE.TARGET, level: 3.333, time: Date.parse('2026-12-01T12:22:54.458Z') });
+  expect(brokerCloseActivity(activities, 'short')).toEqual({ source: CLOSE_SOURCE.USER, level: 3.287, time: Date.parse('2026-12-01T06:00:02.444Z') });
+  expect(brokerCloseActivity(activities.slice(2), 'long')).toBeNull();
+  expect(brokerCloseActivity(undefined, 'long')).toBeNull();
+});
+
+test('reconcile books a deal gone at Capital with the closing order\'s level and time; only an unexpected closer warns', async () => {
+  const now = Date.now();
+  const closedAt = now - 20_000;
+  const cases = [
+    { source: 'TP', note: null, level: 'info', dealNote: "closed at broker (Capital's target)" },
+    { source: 'CLOSE_OUT', note: null, level: 'warn', dealNote: "closed at broker (Capital's margin close-out)" },
+    { source: 'USER', note: NOTE_CLOSE_UNCONFIRMED, level: 'info', dealNote: `${NOTE_CLOSE_UNCONFIRMED}; it went through` },
+    { source: null, note: null, level: 'warn', dealNote: "closed at broker (not in Capital's activity)" },
+  ];
+  for (const c of cases) {
+    const db = new ArenaDB(':memory:');
+    db.setSetting(BROKER_SETTINGS.ENABLED, true);
+    db.setSetting(BROKER_SETTINGS.RUN_ACCOUNTS, { [RUN]: ACCOUNT });
+    db.setSetting(BROKER_SETTINGS.ACCOUNTS, { [ACCOUNT]: { name: NAME, allocation: 100000, hedging: true, leverage: 1, killed: false } });
+    const asked: string[] = [];
+    const client = {
+      historyTransactions: async () => ({ transactions: [], complete: true }), logins: 1, selectAccount: async () => {},
+      get: async (path: string) => {
+        if (path === '/api/v1/accounts') return { accounts: [{ accountId: ACCOUNT, accountName: NAME, balance: { balance: 100000, deposit: 100000, profitLoss: 0 } }] };
+        if (path === '/api/v1/accounts/preferences') return { hedgingMode: true, leverages: {} };
+        if (path.startsWith('/api/v1/history/activity')) {
+          asked.push(path);
+          return { activities: c.source === null ? [] : [{ dateUTC: new Date(closedAt).toISOString().slice(0, 23), source: c.source, type: 'POSITION', status: 'ACCEPTED', details: { direction: 'SELL', level: 1.1234 } }] };
+        }
+        return { positions: [] };
+      },
+    } as unknown as CapitalClient;
+    const candidate: MirrorCandidate = { runId: RUN, epic: EPIC, tier: 1, score: 0, side: LONG,
+      entry: { size: 500, price: 1.12, time: now - 120_000, stopLoss: 1.1, takeProfit: 1.1234 } };
+    db.insertDeal({ account: NAME, account_id: ACCOUNT, run_id: RUN, epic: EPIC, side: LONG, size: 100, paper_size: 500,
+      deal_id: 'ours', status: DEAL_STATUS.OPEN, open_time: now - 120_000, open_price: 1.12, paper_open_price: 1.12, close_time: null,
+      close_price: null, paper_close_price: null, pnl: null, note: c.note });
+    const mirror = new BrokerMirror(client, db, { prefix: 'Arena', accountTiers: { [NAME]: 1 } });
+    mirror.setCandidateSource(() => [candidate]);
+    try {
+      await mirror.start();
+      for (let i = 0; i < 200 && db.openDeals().length; i++) await Bun.sleep(10);
+      const deal = db.dealsForRun(RUN)[0]!;
+      expect(asked[0]).toContain('dealId=ours');
+      expect(deal).toMatchObject({ status: DEAL_STATUS.CLOSED, note: c.dealNote, close_price: c.source === null ? null : 1.1234 });
+      if (c.source !== null) expect(deal.close_time).toBe(closedAt);
+      const event = db.events(50).find(e => /closed at the broker|went through/.test(e.message))!;
+      expect(event.level).toBe(c.level);
+    } finally { mirror.stop(); db.db.close(); }
+  }
 });

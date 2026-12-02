@@ -178,7 +178,12 @@ closes).
   gave no reason; one refused because the market is
   closed waits until `GET /markets/{epic}` says it trades again, without using
   up the retries), and a close, refused or rejected, is retried every minute
-  until it goes through.
+  until it goes through. A deal found gone at Capital (by reconcile, or a close
+  answered "not found") is booked from Capital's activity for that deal
+  (`GET /history/activity?dealId=`, at most one day back): the closing order
+  (its stop, its target, a margin close-out, a close request on the login),
+  level and time. Its own stop or target is an info event; any other closer, or
+  none in the activity, is a warning.
 
 Toggle the mirror, promote, demote and exclude runs on the dashboard's Broker page.
 
