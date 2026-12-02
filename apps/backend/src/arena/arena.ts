@@ -50,7 +50,7 @@ import type { ArenaDB } from './db.ts';
 import { CANDLES_BEFORE_SQL, EQUITY_TAIL_SQL, RUN_KIND } from './db.ts';
 import { Rates } from './rates.ts';
 import { LiveForecastProvider } from './forecast-client.ts';
-import { QuoteStream } from './stream.ts';
+import { QuoteStream, type LiveQuote } from './stream.ts';
 import type { TickJournal } from './tick-journal.ts';
 import type { DiskWorker } from './disk.ts';
 import {TICK_SOURCE,type Tick} from '../engine/ticks.ts';
@@ -92,6 +92,8 @@ export interface ArenaOptions {
  */
 const HOUR_WARM_TIMEOUT_MS = 15_000;
 const HOUSEKEEPING_WARM_TIMEOUT_MS = 60_000;
+/** Quotes kept for the runs while the arena starts (about 25 a second); past it they are only recorded. */
+const MAX_STARTUP_QUOTES = 200_000;
 
 interface Tracked {
   startedAt: number;
@@ -202,17 +204,24 @@ export class Arena {
 
     const fresh = this.createRuns(now);
     step('runs');
+    // A run drops a tick at or below its last tick's sequence, so new ticks are numbered above every restored run's
+    // before the stream records any.
+    if(this.tickJournal)for(const {run} of this.tracked.values()) {
+      const tick=run.snapshot().lastTick;
+      if(tick?.journalId===this.tickJournal.journalId && tick.sequence!==undefined)this.tickJournal.reserveAfter(tick.sequence);
+    }
+    // Quotes are recorded from here rather than after the warm-up, which takes 10–30 s after a deploy and minutes
+    // after a boot: every restart left that much of the tick record empty (20–50 s per deploy, 30 times from 11-21
+    // to 12-02). The warm-up replays the journal only up to here; later quotes wait in startupQuotes.
+    const replayThrough=this.tickJournal?.lastId??Infinity;
+    if (this.liveMode) this.startStream(epics);
     await this.backfill(epics);
     step('backfill');
     const since = Date.now() - HISTORY_DAYS * DAY_MS;
     this.seedDaily(epics, since);
     step('daily bars');
-    this.warmUp(epics, fresh, since);
+    this.warmUp(epics, fresh, since, replayThrough);
     step('warm-up');
-    if(this.tickJournal)for(const {run} of this.tracked.values()) {
-      const tick=run.snapshot().lastTick;
-      if(tick?.journalId===this.tickJournal.journalId && tick.sequence!==undefined)this.tickJournal.reserveAfter(tick.sequence);
-    }
     // The twin check judges the engine that runs now: remember when this version first ran.
     if(this.liveMode && this.db.getSetting<string|null>(ENGINE_VERSION_KEY,null)!==ENGINE_VERSION) {
       this.db.setSetting(ENGINE_VERSION_KEY,ENGINE_VERSION);
@@ -230,19 +239,12 @@ export class Arena {
     );
 
     this.ready = true;
+    this.replayStartupQuotes();
     // Backtests can arrive after createRuns while startup is still warming history.
     // Their API callback cannot schedule a reload until readiness, so recheck persisted gates.
     this.scheduleAdmissions();
     if (!this.liveMode) return;
     this.forecastAvailability.observe(this.forecasts.reachable,Date.now());
-    this.stream = new QuoteStream(
-      this.client,
-      epics,
-      q => this.onQuote(q.epic,q),
-      (level, msg) => this.db.event(level, 'stream', msg),
-      this.tickJournal,
-    );
-    this.stream.start();
     this.stalls.start(startStallProbe());
     this.schedulePoll();
     this.clockTimer = setInterval(() => {
@@ -571,7 +573,7 @@ export class Arena {
    * onBar with orders disabled (to warm their state); restored runs catch up on
    * candles they missed while the arena was down, with orders enabled.
    */
-  private warmUp(epics: string[], fresh: Set<string>, since: number): void {
+  private warmUp(epics: string[], fresh: Set<string>, since: number, replayThrough = Infinity): void {
     for (const epic of epics) {
       const engine = this.engines.get(epic)!;
       const candles = this.db.candlesSince(epic, since);
@@ -638,7 +640,7 @@ export class Arena {
         const t = this.tracked.get(r.runId);
         if (t) t.dirty = true;
       }
-      const tail=this.tickJournal?.recent(epic,Math.max(syncedTo-MINUTE_MS,Date.now()-2*DAY_MS))??[];
+      const tail=(this.tickJournal?.recent(epic,Math.max(syncedTo-MINUTE_MS,Date.now()-2*DAY_MS))??[]).filter(q=>q.id<=replayThrough);
       const ticks:Tick[]=tail.map(q=>({time:q.time,receivedAt:q.receivedAt,bid:q.bid,ask:q.ask,source:TICK_SOURCE.RECORDED,sequence:q.id,journalId:this.tickJournal!.journalId}));
       engine.seedTickHistory(ticks.filter(q=>q.time<syncedTo),syncedTo);
       const dispatchRecovery=(closed:ClosedBar[])=>{
@@ -753,6 +755,39 @@ export class Arena {
         bar: cb.bar,
       }));
     if (items.length > 0) await this.forecasts.prepare(items);
+  }
+
+  private startupQuotes: LiveQuote[] | null = [];
+
+  private startStream(epics: string[]): void {
+    this.stream = new QuoteStream(
+      this.client,
+      epics,
+      q => {
+        if (this.ready) this.onQuote(q.epic, q);
+        else if (this.startupQuotes && this.startupQuotes.length < MAX_STARTUP_QUOTES) this.startupQuotes.push(q);
+      },
+      (level, msg) => this.db.event(level, 'stream', msg),
+      this.tickJournal,
+    );
+    this.stream.start();
+  }
+
+  /**
+   * Quotes the stream delivered while the arena started, in order, as live quotes: the runs act on them late, as after
+   * a stall. A quote in a minute the warm-up already took from Capital's candles is skipped, as in the journal replay.
+   */
+  private replayStartupQuotes(): void {
+    const quotes = this.startupQuotes ?? [];
+    this.startupQuotes = null;
+    let used = 0;
+    for (const q of quotes) {
+      if (q.time < (this.lastCandle.get(q.epic) ?? 0) + MINUTE_MS) continue;
+      this.onQuote(q.epic, q);
+      used++;
+    }
+    if (quotes.length)
+      this.db.event('info', 'arena', `${quotes.length} quotes arrived during startup; ${used} after the warmed-up minutes went to the runs`);
   }
 
   private onQuote(epic: string, q:Tick): void {

@@ -156,6 +156,10 @@ export class TickJournal {
     return id;
   }
   /** A saved run may have observed a buffered tick before a crash. Never reuse its sequence. */
+  /** The sequence number of the last tick recorded (or reserved). */
+  get lastId(): number {
+    return this.nextId;
+  }
   reserveAfter(through: number): void {
     if (!Number.isSafeInteger(through) || through <= this.nextId) return;
     const missing = through - this.nextId;

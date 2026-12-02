@@ -112,7 +112,12 @@ request that times out or loses its connection is sent once more before its agen
   observed live path. Tick-built bars and per-run tick watermarks preserve that path across restarts.
 - On start the arena backfills 120 days of candles, replays them so new agents
   warm up (orders disabled), and restores existing runs from their snapshot,
-  catching up on candles they missed while the service was down.
+  catching up on candles they missed while the service was down. The quote
+  stream starts once the runs are restored, before the backfill and warm-up, so
+  a restart leaves only the old process's exit, the agent load and the run
+  restore (about 10 s after a deploy) out of the tick record. The warm-up replays the
+  journal up to the stream's start; quotes that arrive meanwhile go to the runs
+  as live quotes when the arena is ready, except in minutes it took from candles.
 - Daily series start earlier: before the replay, every 1d series is seeded with
   the lab's daily bars from 2024-01 up to the 120-day window (built from the
   lab's 1-minute history the same way, pushed nightly by `push-history`), so
