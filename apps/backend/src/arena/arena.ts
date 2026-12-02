@@ -58,6 +58,7 @@ import {ENGINE_VERSION} from '../engine/version.ts';
 import { ForecastAvailability } from './dependency.ts';
 import { CpuBudget } from './cpu-budget.ts';
 import { describeStall, StallMonitor } from './stall-monitor.ts';
+import { describeSlowPoll, PollTiming, SLOW_POLL_MS } from './poll-timing.ts';
 import { startStallProbe } from './stall-probe.ts';
 import { ENGINE_SINCE_KEY, ENGINE_VERSION_KEY } from './twins.ts';
 
@@ -680,23 +681,33 @@ export class Arena {
     try {
       const started = performance.now();
       const now = Date.now();
+      const timing = new PollTiming(started);
       await this.refreshMarkets();
+      timing.lap('markets');
       for (const [epic] of this.engines) {
         const last = this.lastCandle.get(epic) ?? this.db.lastCandleTime(epic) ?? now - HOUR_MS;
+        const from = performance.now();
         try {
           await this.fetchCandles(epic, last + MINUTE_MS, now, true);
         } catch (err) {
           this.db.event('warn', 'arena', `candle poll failed for ${epic}: ${err instanceof Error ? err.message : err}`);
         }
+        timing.epic(epic, performance.now() - from);
       }
+      timing.lap('candles');
       // The hour's equity points go to a page per run, most of them evicted since the last hour on a busy PC.
-      if (this.disk && Math.floor(Date.now() / HOUR_MS) * HOUR_MS !== this.lastHourWritten)
+      if (this.disk && Math.floor(Date.now() / HOUR_MS) * HOUR_MS !== this.lastHourWritten) {
         await this.disk.warm(EQUITY_TAIL_SQL, [...this.tracked.keys()].map(id => [id]), HOUR_WARM_TIMEOUT_MS);
+        timing.lap('hour warm');
+      }
       this.persistAll(false);
+      timing.lap('persist');
       // Not awaited: its warming reads may take minutes, and the next poll must not wait for them.
       if (now % HOUR_MS < MINUTE_MS + POLL_OFFSET_MS * 2) void this.housekeeping(now);
       this.lastPollMs = performance.now() - started;
       this.maxPollMs = Math.max(this.maxPollMs, this.lastPollMs);
+      if (this.lastPollMs >= SLOW_POLL_MS)
+        this.db.event('warn', 'arena', describeSlowPoll(this.lastPollMs, timing));
     } catch (err) {
       this.db.event('error', 'arena', `poll failed: ${err instanceof Error ? err.message : err}`);
     } finally {
