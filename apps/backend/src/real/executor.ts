@@ -24,7 +24,7 @@ import { MarketEngine, type ClosedBar } from '../engine/market.ts';
 import type { AgentRun, RunEvent } from '../engine/run.ts';
 import { VirtualVenue, DEFAULT_EXECUTION_MS } from '../engine/venue.ts';
 import { TIMEFRAME_MS, type Side } from '../sdk/types.ts';
-import { closingDirection, confirmsDeal } from '../arena/broker.ts';
+import { closeSourceLabel, closingDirection, confirmsDeal, isProtectiveClose, readBrokerClose, type BrokerClose } from '../arena/broker.ts';
 import { QuoteStream } from '../arena/stream.ts';
 import { RealDB, type RealAssignment, type RealDealRow } from './db.ts';
 import { realOrderSize } from './sizing.ts';
@@ -595,8 +595,21 @@ export class RealExecutor {
 
       for (const d of tracked) {
         if (d.deal_id && !openById.has(d.deal_id) && Date.now() - d.open_time > 30_000) {
-          this.db.updateDeal(d.id, { status: 'closed', close_time: Date.now(), note: 'closed at broker (stop/TP or manual)' });
-          this.db.event('info', 'real', `live deal ${d.deal_id} (${d.epic}) closed at broker`);
+          // Capital's activity says which order closed it (its stop, its target, a close-out), at what level and when.
+          const c = await this.brokerClose(d);
+          const pnl = c?.level == null || d.open_price === null ? null : livePnl(d.side, d.size, d.open_price, c.level);
+          this.db.updateDeal(d.id, {
+            status: 'closed',
+            close_time: c?.time ?? Date.now(),
+            close_price: c?.level ?? null,
+            pnl,
+            note: `closed at broker (${c ? closeSourceLabel(c.source) : "not in Capital's activity"})`,
+          });
+          this.db.event(
+            c && isProtectiveClose(c.source) ? 'info' : 'warn',
+            'real',
+            `live deal ${d.deal_id} (${d.epic}) closed at broker by ${c ? closeSourceLabel(c.source) : "an order missing from Capital's activity"}${c?.level == null ? '' : ` @ ${c.level} pnl=${pnl}`}`,
+          );
         }
       }
     } catch (err) {
@@ -753,16 +766,19 @@ export class RealExecutor {
       const closePrice = conf.level ?? null;
       const pnl =
         conf.profit ??
-        (closePrice !== null && current.open_price !== null
-          ? current.side === 'long'
-            ? (closePrice - current.open_price) * current.size
-            : (current.open_price - closePrice) * current.size
-          : null);
+        (closePrice !== null && current.open_price !== null ? livePnl(current.side, current.size, current.open_price, closePrice) : null);
       this.db.updateDeal(d.id, { status: 'closed', close_time: Date.now(), close_price: closePrice, pnl, note });
       this.db.event('info', 'real', `LIVE CLOSE ${current.epic} (${current.deal_id}) @ ${closePrice} pnl=${pnl} (${note})`);
     } catch (err) {
       if (err instanceof CapitalApiError && err.status === 404) {
-        this.db.updateDeal(d.id, { status: 'closed', close_time: Date.now(), note: `${note}; already closed at broker` });
+        const c = await this.brokerClose(current);
+        this.db.updateDeal(d.id, {
+          status: 'closed',
+          close_time: c?.time ?? Date.now(),
+          close_price: c?.level ?? null,
+          pnl: c?.level == null || current.open_price === null ? null : livePnl(current.side, current.size, current.open_price, c.level),
+          note: `${note}; already closed at broker${c ? ` (${closeSourceLabel(c.source)})` : ''}`,
+        });
         return;
       }
       this.fail(`close ${current.deal_id}`, err);
@@ -803,6 +819,17 @@ export class RealExecutor {
     return next;
   }
 
+  /** Which order closed a live deal that is gone at Capital; null when the activity cannot say. */
+  private async brokerClose(d: RealDealRow): Promise<BrokerClose | null> {
+    if (!d.deal_id) return null;
+    try {
+      return await readBrokerClose(this.client, d.deal_id, d.open_time, d.side);
+    } catch (err) {
+      this.db.event('warn', 'real', `activity of live deal ${d.deal_id} (${d.epic}) could not be read: ${errorText(err)}`);
+      return null;
+    }
+  }
+
   private fail(what: string, err: unknown): void {
     this.lastError = `${what}: ${errorText(err)}`;
     this.db.event('error', 'real', this.lastError);
@@ -811,4 +838,8 @@ export class RealExecutor {
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function livePnl(side: Side, size: number, open: number, close: number): number {
+  return side === 'long' ? (close - open) * size : (open - close) * size;
 }

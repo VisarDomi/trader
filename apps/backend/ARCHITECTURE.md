@@ -212,7 +212,8 @@ keeps trading when the PC is off.
   paper equity, with margin capped at 95% of available cash; an order below the broker's minimum
   is skipped with the reason logged. Stop, trailing stop and target go to the broker with each order.
 - **Reconcile (every 60 s):** account, leverage and positions. A lost confirmation is adopted only
-  when exactly one position matches it; a deal gone at the broker is marked closed. The service never
+  when exactly one position matches it; a deal gone at the broker is booked closed from Capital's
+  activity for it (closing order, level, time, and the profit at that level), as on the demo mirror. The service never
   tops up, never changes hedging mode and never touches positions it did not open.
 - **Not on this path:** the demo mirror's 50%-of-allocation kill switch and the daily paper twin
   comparison.

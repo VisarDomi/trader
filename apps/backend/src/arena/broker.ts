@@ -1503,7 +1503,7 @@ export class BrokerMirror {
           this.db.event('info', 'broker', `close of deal ${d.deal_id} (${d.epic}, ${d.run_id}) on ${a.name} went through${at}`);
         else
           this.db.event(
-            c && PROTECTIVE_SOURCES.has(c.source) ? 'info' : 'warn',
+            c && isProtectiveClose(c.source) ? 'info' : 'warn',
             'broker',
             `deal ${d.deal_id} (${d.epic}, ${d.run_id}) on ${a.name} was closed at the broker by ${c ? closeSourceLabel(c.source) : 'an order missing from Capital\'s activity'}${at}`,
           );
@@ -1655,16 +1655,8 @@ export class BrokerMirror {
   /** Which order closed a deal that is gone at Capital, from Capital's activity on the session's account; null if unknown. */
   private async brokerClose(d: DealRow): Promise<BrokerClose | null> {
     if (!d.deal_id) return null;
-    const to = Date.now();
-    const params = new URLSearchParams({
-      from: isoSeconds(Math.max(d.open_time - 60_000, to - ACTIVITY_SPAN_MS)),
-      to: isoSeconds(to),
-      detailed: 'true',
-      dealId: d.deal_id,
-    });
     try {
-      const r = await this.client.get<{ activities?: unknown }>(`/api/v1/history/activity?${params}`);
-      return brokerCloseActivity(r?.activities, d.side as Side);
+      return await readBrokerClose(this.client, d.deal_id, d.open_time, d.side as Side);
     } catch (err) {
       this.db.event('warn', 'broker', `activity of deal ${d.deal_id} (${d.epic}) could not be read: ${errorText(err)}`);
       return null;
@@ -1761,6 +1753,7 @@ const ACTIVITY_SPAN_MS = 24 * HOUR_MS;
 export const CLOSE_SOURCE = { STOP: 'SL', TARGET: 'TP', USER: 'USER', CLOSE_OUT: 'CLOSE_OUT', SYSTEM: 'SYSTEM', DEALER: 'DEALER' } as const;
 /** The deal's own protection: a close by one of these is the order the arena placed with the deal. */
 const PROTECTIVE_SOURCES = new Set<string>([CLOSE_SOURCE.STOP, CLOSE_SOURCE.TARGET]);
+export const isProtectiveClose = (source: string) => PROTECTIVE_SOURCES.has(source);
 
 export function closeSourceLabel(source: string): string {
   switch (source) {
@@ -1782,6 +1775,19 @@ export interface BrokerClose {
  * The close among a deal's activities: the latest accepted POSITION change in the closing direction. The opening
  * activity has the deal's own direction (seen on Arena 08 for NATURALGAS, 2026-12-01: USER BUY then TP SELL).
  */
+/** Reads the close of one deal from Capital's activity on the session's account (the last day only). Throws on a failed request. */
+export async function readBrokerClose(client: CapitalClient, dealId: string, openTime: number, side: Side): Promise<BrokerClose | null> {
+  const to = Date.now();
+  const params = new URLSearchParams({
+    from: isoSeconds(Math.max(openTime - 60_000, to - ACTIVITY_SPAN_MS)),
+    to: isoSeconds(to),
+    detailed: 'true',
+    dealId,
+  });
+  const r = await client.get<{ activities?: unknown }>(`/api/v1/history/activity?${params}`);
+  return brokerCloseActivity(r?.activities, side);
+}
+
 export function brokerCloseActivity(activities: unknown, side: Side): BrokerClose | null {
   if (!Array.isArray(activities)) return null;
   const closing = closingDirection(side);

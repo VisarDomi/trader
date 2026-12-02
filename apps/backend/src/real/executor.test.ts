@@ -16,6 +16,7 @@ function mockLiveClient(opts?: { usdBalance?: number; usdAvailable?: number; ind
   const positions: { position: { dealId: string; direction: string; size: number; level: number }; market: { epic: string; bid: number; offer: number } }[] = [];
   const orders: unknown[] = [];
   const closed: string[] = [];
+  const activities: unknown[] = [];
   let seq = 0;
 
   const client = {
@@ -50,6 +51,7 @@ function mockLiveClient(opts?: { usdBalance?: number; usdAvailable?: number; ind
         positions.push({ position: { dealId, direction: last!.direction, size: last!.size, level: 7090 }, market: { epic: last!.epic, bid: 7089.5, offer: 7090 } });
         return { dealStatus: 'ACCEPTED', epic: last!.epic, direction: last!.direction, size: last!.size, dealId, level: 7090 };
       }
+      if (path.startsWith('/api/v1/history/activity')) return { activities: activities.splice(0) };
       throw new Error(`unexpected GET ${path}`);
     },
     async post(path: string, body: unknown) {
@@ -75,7 +77,7 @@ function mockLiveClient(opts?: { usdBalance?: number; usdAvailable?: number; ind
     },
   } as unknown as CapitalClient;
 
-  return { client, selected, orders, closed, positions };
+  return { client, selected, orders, closed, positions, activities };
 }
 
 describe('RealExecutor (Hetzner single-agent USD lock)', () => {
@@ -150,6 +152,27 @@ describe('RealExecutor (Hetzner single-agent USD lock)', () => {
       true,
     );
     expect(next.assignment?.runId).toBe('demo:visar-night/midday-200:US100:x200:h3');
+    db.close();
+  });
+
+  test('a live deal Capital closed itself is booked with the closing order, its level, time and profit', async () => {
+    const { client, positions, activities } = mockLiveClient({ usdBalance: 1.0, usdAvailable: 1.0 });
+    const db = new RealDB(':memory:');
+    const ex = new RealExecutor(client, db, { accountId: USD_ID, live: false });
+    await ex.start();
+    const runId = 'demo:visar-night/full-day-200:US500:x200:h1';
+    await ex.assign({ runId, agentId: 'visar-night/full-day-200', epic: 'US500', leverage: 200 }, true);
+    await ex.handleRunEvent({ type: 'order', kind: 'open', runId, side: 'long', size: 60, price: 7090, time: Date.now(), stopLoss: 7070, takeProfit: null });
+    const deal = db.openDeals()[0]!;
+    db.updateDeal(deal.id, { open_time: Date.now() - 120_000 });
+    const stoppedAt = Date.now() - 30_000;
+    positions.splice(0);
+    activities.push({ dateUTC: new Date(stoppedAt).toISOString().slice(0, 23), source: 'SL', type: 'POSITION', status: 'ACCEPTED', details: { direction: 'SELL', level: 7069.5 } });
+    await ex.reconcile();
+    const booked = db.deals(10).find(d => d.id === deal.id)!;
+    expect(booked).toMatchObject({ status: 'closed', close_price: 7069.5, close_time: stoppedAt, note: "closed at broker (Capital's stop)" });
+    expect(booked.pnl).toBeCloseTo((7069.5 - 7090) * deal.size, 9);
+    expect(db.events(5).find(e => e.message.includes('closed at broker'))?.level).toBe('info');
     db.close();
   });
 
